@@ -49,7 +49,7 @@ def main() -> None:
     )
     parser.add_argument(
         "--baseline-mode",
-        choices=("trace", "wavefront"),
+        choices=("trace", "wavefront", "simd-wavefront"),
         default="trace",
         help="mode used for the optional baseline binary (default: trace)",
     )
@@ -63,6 +63,11 @@ def main() -> None:
         action="store_true",
         help="also benchmark and compare single-read tiled parallelism",
     )
+    parser.add_argument(
+        "--include-simd-wavefront",
+        action="store_true",
+        help="also benchmark and compare OpenMP task + NEON tiled parallelism",
+    )
     parser.add_argument("--threads", type=int, default=0)
     parser.add_argument("--tile-rows", type=int, default=0)
     parser.add_argument("--tile-columns", type=int, default=0)
@@ -71,10 +76,14 @@ def main() -> None:
     args = parser.parse_args()
     if args.repeats <= 0:
         parser.error("repeats must be positive")
-    if args.trace_only and not args.baseline_binary:
-        parser.error("--trace-only requires --baseline-binary")
-    if args.baseline_mode == "wavefront" and not args.include_wavefront:
+    if args.baseline_binary and args.baseline_mode == "wavefront" and not args.include_wavefront:
         parser.error("--baseline-mode wavefront requires --include-wavefront")
+    if (args.baseline_binary and args.baseline_mode == "simd-wavefront" and
+            not args.include_simd_wavefront):
+        parser.error("--baseline-mode simd-wavefront requires --include-simd-wavefront")
+    if (args.trace_only and not args.baseline_binary and
+            not (args.include_wavefront or args.include_simd_wavefront)):
+        parser.error("--trace-only requires a baseline or a parallel candidate mode")
 
     binary = args.binary.resolve()
     baseline_binary = (
@@ -89,6 +98,8 @@ def main() -> None:
     modes = ("trace",) if args.trace_only else ("full", "rolling", "trace")
     if args.include_wavefront:
         modes = (*modes, "wavefront")
+    if args.include_simd_wavefront:
+        modes = (*modes, "simd-wavefront")
     wavefront_options = (
         "--threads",
         str(args.threads),
@@ -113,7 +124,7 @@ def main() -> None:
             reads,
             mode,
             (baseline_wavefront_options if baseline else wavefront_options)
-            if mode == "wavefront" else (),
+            if mode in ("wavefront", "simd-wavefront") else (),
         )
 
     outputs = {mode: run_mode(binary, mode)[0] for mode in modes}
@@ -128,12 +139,12 @@ def main() -> None:
                 f"ERROR: baseline {args.baseline_mode} and candidate "
                 f"{reference_mode} outputs differ"
             )
-    if args.trace_only and args.include_wavefront:
-        print("correctness=exact (trace and wavefront CSV outputs match)")
+    if args.trace_only and (args.include_wavefront or args.include_simd_wavefront):
+        print("correctness=exact (trace and parallel CSV outputs match)")
     elif args.trace_only:
         print("correctness=exact (candidate and baseline trace CSV outputs match)")
-    elif args.include_wavefront:
-        print("correctness=exact (full, rolling, trace, and wavefront CSV outputs match)")
+    elif args.include_wavefront or args.include_simd_wavefront:
+        print("correctness=exact (all candidate CSV outputs match)")
     else:
         print("correctness=exact (full, rolling, and trace CSV outputs match)")
 
@@ -171,6 +182,11 @@ def main() -> None:
         print(
             "speedup_trace_over_wavefront="
             f"{medians['trace'] / medians['wavefront']:.3f}x"
+        )
+    if args.include_simd_wavefront:
+        print(
+            "speedup_trace_over_simd_wavefront="
+            f"{medians['trace'] / medians['simd-wavefront']:.3f}x"
         )
     if baseline_binary is not None:
         print(

@@ -5,6 +5,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <exception>
 #include <fstream>
 #include <iomanip>
@@ -12,10 +13,12 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <numeric>
 #include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
+#include <omp.h>
 
 #if defined(__aarch64__) || defined(__arm64__)
 #include <arm_neon.h>
@@ -701,142 +704,981 @@ Alignment smith_waterman_wavefront(const std::string& read,
     return best;
 }
 
+#if defined(__aarch64__) || defined(__arm64__)
+bool smith_waterman_simd_wavefront_score_safe(const std::string& read,
+                                             const std::string& reference,
+                                             const Scoring& scoring) {
+    if (scoring.match <= 0 ||
+        scoring.match > std::numeric_limits<std::int16_t>::max() ||
+        scoring.mismatch < std::numeric_limits<std::int16_t>::min() ||
+        scoring.gap < std::numeric_limits<std::int16_t>::min()) {
+        return false;
+    }
+    return std::min(read.size(), reference.size()) <=
+        static_cast<std::size_t>(std::numeric_limits<std::int16_t>::max() /
+                                 scoring.match);
+}
+
+Alignment smith_waterman_simd_wavefront(const std::string& read,
+                                        const std::string& reference,
+                                        const Scoring& scoring,
+                                        std::size_t requested_threads,
+                                        std::size_t tile_rows,
+                                        std::size_t tile_columns,
+                                        double& dp_seconds) {
+    // Unlike simd-omp (which vectorizes across independent reads), this kernel
+    // vectorizes independent cells on an anti-diagonal within one read. OpenMP
+    // tasks share the read-only reference and publish only tile borders.
+    const std::size_t effective_tile_rows = tile_rows == 0
+        ? (read.size() <= 160 ? 32
+           : read.size() <= 512 ? 64
+           : read.size() > 4096 ? 192 : 128)
+        : tile_rows;
+    const std::size_t effective_tile_columns = tile_columns == 0
+        ? (read.size() > 512
+               ? (reference.size() >= 200'000 ? 4096 : 1024)
+               : 2048)
+        : tile_columns;
+    if (effective_tile_rows == 0 || effective_tile_columns == 0 ||
+        effective_tile_columns % 4 != 0) {
+        throw std::runtime_error(
+            "SIMD wavefront tile rows moraju biti pozitivni, a kolone višekratnik broja 4");
+    }
+    const std::size_t size_limit = std::numeric_limits<std::size_t>::max();
+    if (effective_tile_rows > size_limit - 2 ||
+        effective_tile_columns > size_limit - 3) {
+        throw std::length_error("SIMD wavefront tile dimensions are too large");
+    }
+
+    const std::size_t tile_row_count =
+        read.size() / effective_tile_rows +
+        (read.size() % effective_tile_rows != 0);
+    const std::size_t tile_column_count =
+        reference.size() / effective_tile_columns +
+        (reference.size() % effective_tile_columns != 0);
+    if (tile_row_count != 0 && tile_column_count >
+        std::numeric_limits<std::size_t>::max() / tile_row_count) {
+        throw std::length_error("SIMD wavefront tile grid is too large");
+    }
+    const std::size_t tile_count = tile_row_count * tile_column_count;
+    const std::size_t bottom_stride = effective_tile_columns + 1;
+    const std::size_t right_stride = effective_tile_rows + 1;
+    if (tile_count > std::numeric_limits<std::size_t>::max() / bottom_stride ||
+        tile_count > std::numeric_limits<std::size_t>::max() / right_stride) {
+        throw std::length_error("SIMD wavefront border storage is too large");
+    }
+    const std::size_t direction_bytes_per_row =
+        reference.size() / 4 + (reference.size() % 4 != 0);
+    if (direction_bytes_per_row >
+        std::numeric_limits<std::size_t>::max() / read.size()) {
+        throw std::length_error("Traceback matrica je prevelika");
+    }
+
+    const int worker_limit = requested_threads == 0
+        ? omp_get_max_threads()
+        : static_cast<int>(std::min<std::size_t>(
+              requested_threads,
+              static_cast<std::size_t>(std::numeric_limits<int>::max())));
+    const std::size_t maximum_wavefront_size =
+        std::min(tile_row_count, tile_column_count);
+    const int worker_count = std::max(1, std::min(
+        worker_limit, static_cast<int>(std::min<std::size_t>(
+            maximum_wavefront_size,
+            static_cast<std::size_t>(std::numeric_limits<int>::max())))));
+
+    const bool use_16bit_scores =
+        smith_waterman_simd_wavefront_score_safe(read, reference, scoring);
+
+    std::unique_ptr<std::uint8_t[]> directions(
+        new std::uint8_t[read.size() * direction_bytes_per_row]);
+    std::unique_ptr<int[]> bottom_borders(new int[tile_count * bottom_stride]);
+    std::unique_ptr<int[]> right_borders(new int[tile_count * right_stride]);
+    std::vector<WavefrontTile> tiles(tile_count);
+    for (std::size_t row = 0; row < tile_row_count; ++row) {
+        const std::size_t height = std::min(
+            effective_tile_rows, read.size() - row * effective_tile_rows);
+        for (std::size_t column = 0; column < tile_column_count; ++column) {
+            const std::size_t width = std::min(
+                effective_tile_columns,
+                reference.size() - column * effective_tile_columns);
+            tiles[row * tile_column_count + column] =
+                WavefrontTile{height, width, 0, 0, 0};
+        }
+    }
+
+    // Each OpenMP worker owns reusable diagonal, boundary, and packed-direction
+    // scratch. Tasks are tied and do not suspend while processing a tile.
+    const std::size_t diagonal_stride = effective_tile_rows + 2;
+    const std::size_t tile_direction_stride =
+        (effective_tile_columns + 3) / 4;
+    if (effective_tile_columns > size_limit - effective_tile_rows - 2 ||
+        diagonal_stride > size_limit / 3 ||
+        static_cast<std::size_t>(worker_count) >
+            size_limit / (3 * diagonal_stride) ||
+        static_cast<std::size_t>(worker_count) >
+            size_limit / (effective_tile_columns + effective_tile_rows + 2) ||
+        effective_tile_rows > size_limit / tile_direction_stride ||
+        static_cast<std::size_t>(worker_count) >
+            size_limit / (effective_tile_rows * tile_direction_stride) ||
+        tile_row_count == size_limit || tile_column_count == size_limit ||
+        tile_row_count + 1 > size_limit / (tile_column_count + 1)) {
+        throw std::length_error("SIMD wavefront scratch storage is too large");
+    }
+    std::vector<std::int16_t> diagonal_scratch(
+        static_cast<std::size_t>(worker_count) * 3 * diagonal_stride, 0);
+    std::vector<std::int32_t> diagonal_scratch32(
+        static_cast<std::size_t>(worker_count) * 3 * diagonal_stride, 0);
+    std::vector<int> boundary_scratch(static_cast<std::size_t>(worker_count) *
+        (effective_tile_columns + effective_tile_rows + 2), 0);
+    std::vector<std::uint8_t> packed_direction_scratch(
+        static_cast<std::size_t>(worker_count) * effective_tile_rows *
+        tile_direction_stride, 0);
+    std::unique_ptr<unsigned char[]> dependency_tokens(
+        new unsigned char[(tile_row_count + 1) * (tile_column_count + 1)]);
+    int* bottom_data = bottom_borders.get();
+    int* right_data = right_borders.get();
+    std::uint8_t* direction_data = directions.get();
+    const char* read_bases = read.data();
+    const char* reference_bases = reference.data();
+
+    const auto process_tile = [&](std::size_t tile_row,
+                                  std::size_t tile_column,
+                                  std::size_t worker) {
+        const std::size_t tile_index = tile_row * tile_column_count + tile_column;
+        const std::size_t read_begin = tile_row * effective_tile_rows;
+        const std::size_t reference_begin = tile_column * effective_tile_columns;
+        const WavefrontTile& tile = tiles[tile_index];
+        const std::size_t height = tile.height;
+        const std::size_t width = tile.width;
+        int* bottom = bottom_data + tile_index * bottom_stride;
+        int* right = right_data + tile_index * right_stride;
+        const int* north = tile_row == 0
+            ? nullptr
+            : bottom_data + (tile_index - tile_column_count) * bottom_stride;
+        const int* west = tile_column == 0
+            ? nullptr
+            : right_data + (tile_index - 1) * right_stride;
+
+        // Zero is the local-alignment boundary for the top/left edge tiles.
+        int* worker_boundaries = boundary_scratch.data() + worker *
+            (effective_tile_columns + effective_tile_rows + 2);
+        int* top_boundary = worker_boundaries;
+        int* left_boundary = top_boundary + effective_tile_columns + 1;
+        std::fill_n(top_boundary, width + 1, 0);
+        std::fill_n(left_boundary, height + 1, 0);
+        if (north != nullptr) std::copy_n(north, width + 1, top_boundary);
+        if (west != nullptr) std::copy_n(west, height + 1, left_boundary);
+        bottom[0] = left_boundary[height];
+        right[0] = top_boundary[width];
+
+        const std::size_t tile_direction_bytes = (width + 3) / 4;
+        std::uint8_t* tile_directions = packed_direction_scratch.data() +
+            worker * effective_tile_rows * tile_direction_stride;
+        std::fill_n(tile_directions, height * tile_direction_stride, 0);
+
+        int tile_best_score = 0;
+        std::size_t tile_best_read_end = 0;
+        std::size_t tile_best_reference_end = 0;
+        if (use_16bit_scores) {
+        std::int16_t* diagonal_zero = diagonal_scratch.data() +
+            worker * 3 * diagonal_stride;
+        std::int16_t* diagonal_one = diagonal_zero + diagonal_stride;
+        std::int16_t* diagonal_current = diagonal_one + diagonal_stride;
+        std::fill_n(diagonal_zero, 3 * diagonal_stride, 0);
+        diagonal_zero[0] = static_cast<std::int16_t>(top_boundary[0]);
+        if (width >= 1) diagonal_one[0] = static_cast<std::int16_t>(top_boundary[1]);
+        if (height >= 1) diagonal_one[1] = static_cast<std::int16_t>(left_boundary[1]);
+
+        const int16x8_t zero = vdupq_n_s16(0);
+        const int16x8_t match_score = vdupq_n_s16(static_cast<std::int16_t>(scoring.match));
+        const int16x8_t mismatch_score = vdupq_n_s16(static_cast<std::int16_t>(scoring.mismatch));
+        const int16x8_t gap_score = vdupq_n_s16(static_cast<std::int16_t>(scoring.gap));
+        const std::size_t last_diagonal = height + width;
+        for (std::size_t diagonal = 2; diagonal <= last_diagonal; ++diagonal) {
+            diagonal_current[0] = static_cast<std::int16_t>(diagonal <= width
+                ? top_boundary[diagonal] : 0);
+            if (diagonal <= height) {
+                diagonal_current[diagonal] =
+                    static_cast<std::int16_t>(left_boundary[diagonal]);
+            }
+            const std::size_t first_row = std::max<std::size_t>(
+                1, diagonal > width ? diagonal - width : 1);
+            const std::size_t last_row = std::min(height, diagonal - 1);
+            std::size_t local_read_end = first_row;
+            for (; local_read_end + 7 <= last_row; local_read_end += 8) {
+                const std::size_t local_reference_end = diagonal - local_read_end;
+                const uint8x8_t read_lanes = vld1_u8(
+                    reinterpret_cast<const std::uint8_t*>(
+                        read_bases + read_begin + local_read_end - 1));
+                const uint8x8_t reference_lanes = vrev64_u8(vld1_u8(
+                    reinterpret_cast<const std::uint8_t*>(reference_bases +
+                        reference_begin + local_reference_end - 8)));
+                const int16x8_t match_mask = vmovl_s8(vreinterpret_s8_u8(
+                    vceq_u8(read_lanes, reference_lanes)));
+                const int16x8_t substitutions = vbslq_s16(
+                    match_mask, match_score, mismatch_score);
+                const int16x8_t diagonal_scores = vaddq_s16(
+                    vld1q_s16(diagonal_zero + local_read_end - 1), substitutions);
+                const int16x8_t up_scores = vaddq_s16(
+                    vld1q_s16(diagonal_one + local_read_end - 1), gap_score);
+                const int16x8_t left_scores = vaddq_s16(
+                    vld1q_s16(diagonal_one + local_read_end), gap_score);
+                const int16x8_t scores = vmaxq_s16(zero,
+                    vmaxq_s16(diagonal_scores,
+                              vmaxq_s16(up_scores, left_scores)));
+                const uint16x8_t positive = vreinterpretq_u16_s16(
+                    vcgtq_s16(scores, zero));
+                const uint16x8_t choose_diagonal = vandq_u16(
+                    vreinterpretq_u16_s16(vceqq_s16(diagonal_scores, scores)),
+                    positive);
+                const uint16x8_t choose_up = vandq_u16(
+                    vandq_u16(
+                        vreinterpretq_u16_s16(vceqq_s16(up_scores, scores)),
+                        positive), vmvnq_u16(choose_diagonal));
+                const uint16x8_t choose_left = vandq_u16(
+                    vandq_u16(
+                        vreinterpretq_u16_s16(vceqq_s16(left_scores, scores)),
+                        positive),
+                    vmvnq_u16(vorrq_u16(choose_diagonal, choose_up)));
+                const uint16x8_t directions_vector = vaddq_u16(
+                    vaddq_u16(vandq_u16(choose_diagonal, vdupq_n_u16(1)),
+                              vandq_u16(choose_up, vdupq_n_u16(2))),
+                    vandq_u16(choose_left, vdupq_n_u16(3)));
+                std::int16_t score_values[8];
+                std::uint16_t direction_values[8];
+                vst1q_s16(score_values, scores);
+                vst1q_u16(direction_values, directions_vector);
+                vst1q_s16(diagonal_current + local_read_end, scores);
+                const std::int16_t vector_best = vmaxvq_s16(scores);
+                if (vector_best >= tile_best_score && vector_best > 0) {
+                    for (std::size_t lane = 0; lane < 8; ++lane) {
+                        if (score_values[lane] != vector_best) continue;
+                        const std::size_t i = local_read_end + lane;
+                        const std::size_t j = diagonal - i;
+                        const std::size_t global_i = read_begin + i;
+                        const std::size_t global_j = reference_begin + j;
+                        if (vector_best > tile_best_score ||
+                            global_i < tile_best_read_end ||
+                            (global_i == tile_best_read_end &&
+                             global_j < tile_best_reference_end)) {
+                            tile_best_score = vector_best;
+                            tile_best_read_end = global_i;
+                            tile_best_reference_end = global_j;
+                        }
+                    }
+                }
+                for (std::size_t lane = 0; lane < 8; ++lane) {
+                    const std::size_t i = local_read_end + lane;
+                    const std::size_t j = diagonal - i;
+                    tile_directions[(i - 1) * tile_direction_stride +
+                                    (j - 1) / 4] |= static_cast<std::uint8_t>(
+                        direction_values[lane] << (((j - 1) % 4) * 2));
+                    if (i == height) bottom[j] = score_values[lane];
+                    if (j == width) right[i] = score_values[lane];
+                }
+            }
+
+            for (; local_read_end <= last_row; ++local_read_end) {
+                const std::size_t local_reference_end = diagonal - local_read_end;
+                const std::int32_t diagonal_score =
+                    diagonal_zero[local_read_end - 1] +
+                    (read_bases[read_begin + local_read_end - 1] ==
+                     reference_bases[reference_begin + local_reference_end - 1]
+                         ? scoring.match : scoring.mismatch);
+                const std::int32_t up_score =
+                    diagonal_one[local_read_end - 1] + scoring.gap;
+                const std::int32_t left_score =
+                    diagonal_one[local_read_end] + scoring.gap;
+                const std::int32_t score = std::max(
+                    {0, diagonal_score, up_score, left_score});
+                const unsigned int direction = score == 0 ? 0
+                    : diagonal_score == score ? 1
+                    : up_score == score ? 2 : 3;
+                diagonal_current[local_read_end] = static_cast<std::int16_t>(score);
+                tile_directions[(local_read_end - 1) * tile_direction_stride +
+                                (local_reference_end - 1) / 4] |=
+                    static_cast<std::uint8_t>(
+                        direction << (((local_reference_end - 1) % 4) * 2));
+                if (local_read_end == height) bottom[local_reference_end] = score;
+                if (local_reference_end == width) right[local_read_end] = score;
+                const std::size_t global_i = read_begin + local_read_end;
+                const std::size_t global_j = reference_begin + local_reference_end;
+                if (score > tile_best_score ||
+                    (score == tile_best_score && score > 0 &&
+                     (global_i < tile_best_read_end ||
+                      (global_i == tile_best_read_end &&
+                       global_j < tile_best_reference_end)))) {
+                    tile_best_score = static_cast<int>(score);
+                    tile_best_read_end = global_i;
+                    tile_best_reference_end = global_j;
+                }
+            }
+
+            std::swap(diagonal_zero, diagonal_one);
+            std::swap(diagonal_one, diagonal_current);
+        }
+        } else {
+            std::int32_t* diagonal_zero = diagonal_scratch32.data() +
+                worker * 3 * diagonal_stride;
+            std::int32_t* diagonal_one = diagonal_zero + diagonal_stride;
+            std::int32_t* diagonal_current = diagonal_one + diagonal_stride;
+            std::fill_n(diagonal_zero, 3 * diagonal_stride, 0);
+            diagonal_zero[0] = top_boundary[0];
+            if (width >= 1) diagonal_one[0] = top_boundary[1];
+            if (height >= 1) diagonal_one[1] = left_boundary[1];
+
+            const int32x4_t zero = vdupq_n_s32(0);
+            const int32x4_t match_score = vdupq_n_s32(scoring.match);
+            const int32x4_t mismatch_score = vdupq_n_s32(scoring.mismatch);
+            const int32x4_t gap_score = vdupq_n_s32(scoring.gap);
+            const std::size_t last_diagonal = height + width;
+            for (std::size_t diagonal = 2; diagonal <= last_diagonal; ++diagonal) {
+                diagonal_current[0] = diagonal <= width
+                    ? top_boundary[diagonal] : 0;
+                if (diagonal <= height) {
+                    diagonal_current[diagonal] = left_boundary[diagonal];
+                }
+                const std::size_t first_row = std::max<std::size_t>(
+                    1, diagonal > width ? diagonal - width : 1);
+                const std::size_t last_row = std::min(height, diagonal - 1);
+                std::size_t local_read_end = first_row;
+                for (; local_read_end + 3 <= last_row; local_read_end += 4) {
+                    const std::size_t local_reference_end =
+                        diagonal - local_read_end;
+                    std::uint32_t packed_read = 0;
+                    std::uint32_t packed_reference = 0;
+                    std::memcpy(&packed_read,
+                        read_bases + read_begin + local_read_end - 1,
+                        sizeof(packed_read));
+                    std::memcpy(&packed_reference,
+                        reference_bases + reference_begin + local_reference_end - 4,
+                        sizeof(packed_reference));
+                    const uint8x8_t read_lanes = vreinterpret_u8_u32(
+                        vcreate_u32(static_cast<std::uint64_t>(packed_read)));
+                    const uint8x8_t reference_lanes = vrev32_u8(
+                        vreinterpret_u8_u32(
+                            vcreate_u32(static_cast<std::uint64_t>(packed_reference))));
+                    const int8x8_t match_bytes = vreinterpret_s8_u8(
+                        vceq_u8(read_lanes, reference_lanes));
+                    const int16x8_t match_words = vmovl_s8(match_bytes);
+                    const int32x4_t match_mask =
+                        vmovl_s16(vget_low_s16(match_words));
+                    const int32x4_t substitutions = vbslq_s32(
+                        vreinterpretq_u32_s32(match_mask), match_score, mismatch_score);
+                    const int32x4_t diagonal_scores = vaddq_s32(
+                        vld1q_s32(diagonal_zero + local_read_end - 1), substitutions);
+                    const int32x4_t up_scores = vaddq_s32(
+                        vld1q_s32(diagonal_one + local_read_end - 1), gap_score);
+                    const int32x4_t left_scores = vaddq_s32(
+                        vld1q_s32(diagonal_one + local_read_end), gap_score);
+                    const int32x4_t scores = vmaxq_s32(zero,
+                        vmaxq_s32(diagonal_scores,
+                                  vmaxq_s32(up_scores, left_scores)));
+                    const uint32x4_t positive = vreinterpretq_u32_s32(
+                        vcgtq_s32(scores, zero));
+                    const uint32x4_t choose_diagonal = vandq_u32(
+                        vreinterpretq_u32_s32(vceqq_s32(diagonal_scores, scores)),
+                        positive);
+                    const uint32x4_t choose_up = vandq_u32(
+                        vandq_u32(
+                            vreinterpretq_u32_s32(vceqq_s32(up_scores, scores)),
+                            positive), vmvnq_u32(choose_diagonal));
+                    const uint32x4_t choose_left = vandq_u32(
+                        vandq_u32(
+                            vreinterpretq_u32_s32(vceqq_s32(left_scores, scores)),
+                            positive),
+                        vmvnq_u32(vorrq_u32(choose_diagonal, choose_up)));
+                    const uint32x4_t directions_vector = vaddq_u32(
+                        vaddq_u32(vandq_u32(choose_diagonal, vdupq_n_u32(1)),
+                                  vandq_u32(choose_up, vdupq_n_u32(2))),
+                        vandq_u32(choose_left, vdupq_n_u32(3)));
+                    std::int32_t score_values[4];
+                    std::uint32_t direction_values[4];
+                    vst1q_s32(score_values, scores);
+                    vst1q_u32(direction_values, directions_vector);
+                    vst1q_s32(diagonal_current + local_read_end, scores);
+                    const std::int32_t vector_best = vmaxvq_s32(scores);
+                    if (vector_best >= tile_best_score && vector_best > 0) {
+                        for (std::size_t lane = 0; lane < 4; ++lane) {
+                            if (score_values[lane] != vector_best) continue;
+                            const std::size_t i = local_read_end + lane;
+                            const std::size_t j = diagonal - i;
+                            const std::size_t global_i = read_begin + i;
+                            const std::size_t global_j = reference_begin + j;
+                            if (vector_best > tile_best_score ||
+                                global_i < tile_best_read_end ||
+                                (global_i == tile_best_read_end &&
+                                 global_j < tile_best_reference_end)) {
+                                tile_best_score = vector_best;
+                                tile_best_read_end = global_i;
+                                tile_best_reference_end = global_j;
+                            }
+                        }
+                    }
+                    for (std::size_t lane = 0; lane < 4; ++lane) {
+                        const std::size_t i = local_read_end + lane;
+                        const std::size_t j = diagonal - i;
+                        tile_directions[(i - 1) * tile_direction_stride +
+                                        (j - 1) / 4] |= static_cast<std::uint8_t>(
+                            direction_values[lane] << (((j - 1) % 4) * 2));
+                        if (i == height) bottom[j] = score_values[lane];
+                        if (j == width) right[i] = score_values[lane];
+                    }
+                }
+
+                for (; local_read_end <= last_row; ++local_read_end) {
+                    const std::size_t local_reference_end =
+                        diagonal - local_read_end;
+                    const std::int32_t diagonal_score =
+                        diagonal_zero[local_read_end - 1] +
+                        (read_bases[read_begin + local_read_end - 1] ==
+                         reference_bases[reference_begin + local_reference_end - 1]
+                             ? scoring.match : scoring.mismatch);
+                    const std::int32_t up_score =
+                        diagonal_one[local_read_end - 1] + scoring.gap;
+                    const std::int32_t left_score =
+                        diagonal_one[local_read_end] + scoring.gap;
+                    const std::int32_t score = std::max(
+                        {0, diagonal_score, up_score, left_score});
+                    const unsigned int direction = score == 0 ? 0
+                        : diagonal_score == score ? 1
+                        : up_score == score ? 2 : 3;
+                    diagonal_current[local_read_end] = score;
+                    tile_directions[(local_read_end - 1) * tile_direction_stride +
+                                    (local_reference_end - 1) / 4] |=
+                        static_cast<std::uint8_t>(
+                            direction << (((local_reference_end - 1) % 4) * 2));
+                    if (local_read_end == height) bottom[local_reference_end] = score;
+                    if (local_reference_end == width) right[local_read_end] = score;
+                    const std::size_t global_i = read_begin + local_read_end;
+                    const std::size_t global_j = reference_begin + local_reference_end;
+                    if (score > tile_best_score ||
+                        (score == tile_best_score && score > 0 &&
+                         (global_i < tile_best_read_end ||
+                          (global_i == tile_best_read_end &&
+                           global_j < tile_best_reference_end)))) {
+                        tile_best_score = score;
+                        tile_best_read_end = global_i;
+                        tile_best_reference_end = global_j;
+                    }
+                }
+
+                std::swap(diagonal_zero, diagonal_one);
+                std::swap(diagonal_one, diagonal_current);
+            }
+        }
+
+        for (std::size_t local_row = 0; local_row < height; ++local_row) {
+            const std::size_t row_offset =
+                (read_begin + local_row) * direction_bytes_per_row +
+                reference_begin / 4;
+            std::copy_n(tile_directions + local_row * tile_direction_stride,
+                        tile_direction_bytes, direction_data + row_offset);
+        }
+
+        tiles[tile_index].best_score = tile_best_score;
+        tiles[tile_index].best_read_end = tile_best_read_end;
+        tiles[tile_index].best_reference_end = tile_best_reference_end;
+    };
+
+    const auto dp_start = std::chrono::steady_clock::now();
+    #pragma omp parallel num_threads(worker_count)
+    {
+        #pragma omp single
+        {
+            for (std::size_t row = 0; row < tile_row_count; ++row) {
+                for (std::size_t column = 0; column < tile_column_count; ++column) {
+                    const std::size_t token_index =
+                        (row + 1) * (tile_column_count + 1) + column + 1;
+                    const std::size_t north_token =
+                        row * (tile_column_count + 1) + column + 1;
+                    const std::size_t west_token =
+                        (row + 1) * (tile_column_count + 1) + column;
+                    #pragma omp task firstprivate(row, column, token_index, north_token, west_token) \
+                        depend(in: dependency_tokens[north_token], dependency_tokens[west_token]) \
+                        depend(out: dependency_tokens[token_index])
+                    {
+                        process_tile(row, column,
+                            static_cast<std::size_t>(omp_get_thread_num()));
+                    }
+                }
+            }
+            #pragma omp taskwait
+        }
+    }
+
+    Alignment best;
+    for (const auto& tile : tiles) {
+        if (tile.best_score > best.score ||
+            (tile.best_score == best.score && tile.best_score > 0 &&
+             (tile.best_read_end < best.read_end ||
+              (tile.best_read_end == best.read_end &&
+               tile.best_reference_end < best.reference_end)))) {
+            best.score = tile.best_score;
+            best.read_end = tile.best_read_end;
+            best.reference_end = tile.best_reference_end;
+        }
+    }
+
+    std::size_t read_index = best.read_end;
+    std::size_t reference_index = best.reference_end;
+    while (read_index > 0 && reference_index > 0) {
+        const std::size_t direction_row_offset =
+            (read_index - 1) * direction_bytes_per_row;
+        const std::size_t direction_index = reference_index - 1;
+        const unsigned int shift = static_cast<unsigned int>((direction_index % 4) * 2);
+        const std::uint8_t direction = static_cast<std::uint8_t>(
+            (direction_data[direction_row_offset + direction_index / 4] >> shift) & 0x3);
+        if (direction == 0) break;
+        if (direction == 1) {
+            --read_index;
+            --reference_index;
+        } else if (direction == 2) {
+            --read_index;
+        } else {
+            --reference_index;
+        }
+    }
+    best.read_start = read_index;
+    best.reference_start = reference_index;
+    dp_seconds += std::chrono::duration<double>(
+        std::chrono::steady_clock::now() - dp_start).count();
+    return best;
+}
+
+void smith_waterman_simd_wavefront_batch(
+    const std::vector<Sequence>& reads, const std::string& reference,
+    const Scoring& scoring, std::size_t requested_threads,
+    std::size_t tile_rows, std::size_t tile_columns,
+    std::vector<Alignment>& alignments, double& dp_seconds) {
+    if (reads.empty()) return;
+
+    std::size_t total_threads = requested_threads == 0
+        ? static_cast<std::size_t>(std::max(1, omp_get_max_threads()))
+        : requested_threads;
+    total_threads = std::max<std::size_t>(1, std::min<std::size_t>(
+        total_threads, static_cast<std::size_t>(std::numeric_limits<int>::max())));
+
+    // Keep concurrent traceback matrices bounded. The direction matrix is the
+    // dominant per-read allocation; reserve a 512 MiB ceiling for this mode.
+    constexpr std::size_t traceback_budget = 512ULL * 1024 * 1024;
+    const std::size_t direction_bytes_per_row =
+        reference.size() / 4 + (reference.size() % 4 != 0);
+    std::size_t largest_direction_matrix = 0;
+    for (const auto& read : reads) {
+        if (direction_bytes_per_row != 0 && read.bases.size() >
+            std::numeric_limits<std::size_t>::max() / direction_bytes_per_row) {
+            largest_direction_matrix = std::numeric_limits<std::size_t>::max();
+            break;
+        }
+        largest_direction_matrix = std::max(
+            largest_direction_matrix, read.bases.size() * direction_bytes_per_row);
+    }
+    const std::size_t memory_limited_workers = largest_direction_matrix == 0
+        ? total_threads
+        : std::max<std::size_t>(1, traceback_budget / largest_direction_matrix);
+    const std::size_t worker_count = std::max<std::size_t>(1, std::min({
+        reads.size(), total_threads, memory_limited_workers}));
+
+    const std::size_t base_threads = total_threads / worker_count;
+    const std::size_t extra_threads = total_threads % worker_count;
+    std::vector<double> worker_dp_seconds(worker_count, 0.0);
+    std::atomic<std::size_t> next_read{0};
+    std::atomic<bool> cancelled{false};
+    std::exception_ptr failure;
+    std::mutex failure_mutex;
+
+    const auto run_worker = [&](std::size_t worker) {
+        const std::size_t team_size = base_threads +
+            static_cast<std::size_t>(worker < extra_threads);
+        try {
+            while (!cancelled.load(std::memory_order_relaxed)) {
+                const std::size_t read_index =
+                    next_read.fetch_add(1, std::memory_order_relaxed);
+                if (read_index >= reads.size()) break;
+                alignments[read_index] = smith_waterman_simd_wavefront(
+                    reads[read_index].bases, reference, scoring, team_size,
+                    tile_rows, tile_columns, worker_dp_seconds[worker]);
+            }
+        } catch (...) {
+            cancelled.store(true, std::memory_order_relaxed);
+            std::lock_guard<std::mutex> lock(failure_mutex);
+            if (!failure) failure = std::current_exception();
+        }
+    };
+
+    const auto start = std::chrono::steady_clock::now();
+    std::vector<std::thread> workers;
+    workers.reserve(worker_count - 1);
+    try {
+        for (std::size_t worker = 1; worker < worker_count; ++worker) {
+            workers.emplace_back([&, worker] { run_worker(worker); });
+        }
+    } catch (...) {
+        cancelled.store(true, std::memory_order_relaxed);
+        for (auto& worker : workers) worker.join();
+        throw;
+    }
+    run_worker(0);
+    for (auto& worker : workers) worker.join();
+    if (failure) std::rethrow_exception(failure);
+    dp_seconds += std::chrono::duration<double>(
+        std::chrono::steady_clock::now() - start).count();
+}
+
+bool smith_waterman_simd8_supported(const std::vector<Sequence>& reads,
+                                    const std::string& reference,
+                                    const Scoring& scoring) {
+    if (reads.size() < 8) return false;
+    const auto& longest_read = std::max_element(
+        reads.begin(), reads.end(), [](const Sequence& lhs, const Sequence& rhs) {
+            return lhs.bases.size() < rhs.bases.size();
+        })->bases;
+    return longest_read.size() <= std::numeric_limits<std::uint16_t>::max() &&
+        reference.size() <= std::numeric_limits<std::uint16_t>::max() &&
+        smith_waterman_simd_wavefront_score_safe(longest_read, reference, scoring);
+}
+
+template <typename ProcessGroup>
+void run_simd_groups(const std::vector<Sequence>& reads,
+                     const std::string& reference, const Scoring& scoring,
+                     const std::vector<std::size_t>& read_order, std::size_t lanes,
+                     std::size_t requested_threads, bool parallel,
+                     const ProcessGroup& process_group,
+                     std::vector<Alignment>& alignments, double& dp_seconds) {
+    const std::size_t group_count = read_order.size() / lanes;
+    const std::size_t job_count = group_count + read_order.size() % lanes;
+    const auto process_job = [&](std::size_t job) {
+        if (job < group_count) {
+            process_group(job * lanes);
+            return;
+        }
+        const std::size_t read_index =
+            read_order[group_count * lanes + (job - group_count)];
+        double read_dp_seconds = 0.0;
+        alignments[read_index] = smith_waterman_rolling(
+            reads[read_index].bases, reference, scoring, read_dp_seconds);
+    };
+
+    const auto dp_start = std::chrono::steady_clock::now();
+    const std::size_t thread_limit = requested_threads == 0
+        ? static_cast<std::size_t>(omp_get_max_threads())
+        : requested_threads;
+    const int worker_count = static_cast<int>(std::min({
+        thread_limit, job_count,
+        static_cast<std::size_t>(std::numeric_limits<int>::max())}));
+    if (parallel && worker_count > 1) {
+        std::exception_ptr failure;
+        // Each job reads the shared reference and writes its own output slots.
+        // Start with the longest reads to reduce idle time at the end.
+        #pragma omp parallel for default(none) shared(process_job, job_count, failure) \
+            schedule(dynamic, 1) num_threads(worker_count)
+        for (std::size_t job = 0; job < job_count; ++job) {
+            try {
+                process_job(job_count - 1 - job);
+            } catch (...) {
+                #pragma omp critical(swm_simd_failure)
+                {
+                    if (!failure) failure = std::current_exception();
+                }
+            }
+        }
+        if (failure) std::rethrow_exception(failure);
+    } else {
+        for (std::size_t job = 0; job < job_count; ++job) {
+            process_job(job);
+        }
+    }
+    dp_seconds += std::chrono::duration<double>(
+        std::chrono::steady_clock::now() - dp_start).count();
+}
+
+template <typename Base, std::size_t Lanes>
+std::vector<Base> interleave_reads(const std::vector<Sequence>& reads,
+                                   const std::size_t* indices,
+                                   std::size_t (&lengths)[Lanes]) {
+    std::size_t max_length = 0;
+    for (std::size_t lane = 0; lane < Lanes; ++lane) {
+        lengths[lane] = reads[indices[lane]].bases.size();
+        max_length = std::max(max_length, lengths[lane]);
+    }
+    if (max_length > std::numeric_limits<std::size_t>::max() / Lanes) {
+        throw std::length_error("SIMD read batch is too large");
+    }
+    std::vector<Base> bases(max_length * Lanes, 0);
+    for (std::size_t lane = 0; lane < Lanes; ++lane) {
+        const std::string& read = reads[indices[lane]].bases;
+        for (std::size_t i = 0; i < read.size(); ++i) {
+            bases[i * Lanes + lane] = static_cast<unsigned char>(read[i]);
+        }
+    }
+    return bases;
+}
+
+void smith_waterman_simd8_batch(const std::vector<Sequence>& reads,
+                                const std::string& reference,
+                                const Scoring& scoring,
+                                std::vector<Alignment>& alignments,
+                                double& dp_seconds,
+                                std::size_t requested_threads,
+                                bool parallel) {
+    constexpr std::size_t lanes = 8;
+    std::vector<std::size_t> read_order(reads.size());
+    std::iota(read_order.begin(), read_order.end(), 0);
+    std::sort(read_order.begin(), read_order.end(),
+        [&reads](std::size_t lhs, std::size_t rhs) {
+            return reads[lhs].bases.size() < reads[rhs].bases.size();
+        });
+
+    const int16x8_t zero = vdupq_n_s16(0);
+    const auto process_group = [&](std::size_t base) {
+        std::size_t lane_read_lengths[lanes];
+        const auto interleaved_bases = interleave_reads<std::uint16_t>(
+            reads, read_order.data() + base, lane_read_lengths);
+        const std::size_t max_read_length = interleaved_bases.size() / lanes;
+        const char* reference_bases = reference.data();
+
+        struct Column {
+            int16x8_t score;
+            uint16x8_t read_start;
+            uint16x8_t reference_start;
+        };
+        const uint16x8_t coordinate_zero = vdupq_n_u16(0);
+        // A zero-score cell starts at its own coordinates. This also applies
+        // to the top and left boundaries so a diagonal can copy them directly.
+        std::vector<Column> row(reference.size());
+        for (std::size_t j = 0; j < row.size(); ++j) {
+            row[j] = {zero, coordinate_zero,
+                      vdupq_n_u16(static_cast<std::uint16_t>(j + 1))};
+        }
+        int16x8_t best_score = zero;
+        uint16x8_t best_read_start = coordinate_zero;
+        uint16x8_t best_reference_start = coordinate_zero;
+        uint16x8_t best_read_end = coordinate_zero;
+        uint16x8_t best_reference_end = coordinate_zero;
+        const int16x8_t match_score =
+            vdupq_n_s16(static_cast<std::int16_t>(scoring.match));
+        const int16x8_t mismatch_score =
+            vdupq_n_s16(static_cast<std::int16_t>(scoring.mismatch));
+        const int16x8_t gap_score =
+            vdupq_n_s16(static_cast<std::int16_t>(scoring.gap));
+
+        for (std::size_t i = 1; i <= max_read_length; ++i) {
+            const uint16x8_t read_end =
+                vdupq_n_u16(static_cast<std::uint16_t>(i));
+            Column left{zero, read_end, coordinate_zero};
+            Column diagonal{zero, vdupq_n_u16(static_cast<std::uint16_t>(i - 1)),
+                            coordinate_zero};
+            std::int16_t active_lane_values[lanes];
+            for (std::size_t lane = 0; lane < lanes; ++lane) {
+                active_lane_values[lane] = i <= lane_read_lengths[lane] ? -1 : 0;
+            }
+            const int16x8_t active = vld1q_s16(active_lane_values);
+            const uint16x8_t read_base_lanes = vld1q_u16(
+                interleaved_bases.data() + (i - 1) * lanes);
+
+            // Overwrite each column after saving its previous-row state.
+            for (std::size_t j = 0; j < row.size(); ++j) {
+                const uint16x8_t match_mask = vceqq_u16(read_base_lanes,
+                    vdupq_n_u16(static_cast<unsigned char>(reference_bases[j])));
+                const int16x8_t substitution =
+                    vbslq_s16(match_mask, match_score, mismatch_score);
+                const Column up = row[j];
+                const int16x8_t diagonal_score = vaddq_s16(diagonal.score, substitution);
+                const int16x8_t up_score = vaddq_s16(up.score, gap_score);
+                const int16x8_t left_score = vaddq_s16(left.score, gap_score);
+                const int16x8_t cell_score = vandq_s16(active,
+                    vmaxq_s16(zero, vmaxq_s16(diagonal_score, vmaxq_s16(up_score, left_score))));
+
+                const uint16x8_t positive = vcgtq_s16(cell_score, zero);
+                const uint16x8_t choose_diagonal = vceqq_s16(diagonal_score, cell_score);
+                const uint16x8_t choose_up = vceqq_s16(up_score, cell_score);
+                const uint16x8_t reference_end =
+                    vdupq_n_u16(static_cast<std::uint16_t>(j + 1));
+                const uint16x8_t read_start = vbslq_u16(positive,
+                    vbslq_u16(choose_diagonal, diagonal.read_start,
+                        vbslq_u16(choose_up, up.read_start, left.read_start)), read_end);
+                const uint16x8_t reference_start = vbslq_u16(positive,
+                    vbslq_u16(choose_diagonal, diagonal.reference_start,
+                        vbslq_u16(choose_up, up.reference_start, left.reference_start)),
+                    reference_end);
+
+                left = {cell_score, read_start, reference_start};
+                row[j] = left;
+                diagonal = up;
+
+                const uint16x8_t new_best = vcgtq_s16(cell_score, best_score);
+                best_score = vbslq_s16(new_best, cell_score, best_score);
+                best_read_start = vbslq_u16(new_best, read_start, best_read_start);
+                best_reference_start = vbslq_u16(new_best, reference_start, best_reference_start);
+                best_read_end = vbslq_u16(new_best, read_end, best_read_end);
+                best_reference_end = vbslq_u16(new_best, reference_end, best_reference_end);
+            }
+        }
+
+        std::int16_t scores[lanes];
+        std::uint16_t read_starts[lanes], reference_starts[lanes];
+        std::uint16_t read_ends[lanes], reference_ends[lanes];
+        vst1q_s16(scores, best_score);
+        vst1q_u16(read_starts, best_read_start);
+        vst1q_u16(reference_starts, best_reference_start);
+        vst1q_u16(read_ends, best_read_end);
+        vst1q_u16(reference_ends, best_reference_end);
+        for (std::size_t lane = 0; lane < lanes; ++lane) {
+            const std::size_t read_index = read_order[base + lane];
+            alignments[read_index] = Alignment{
+                static_cast<int>(scores[lane]),
+                static_cast<std::size_t>(reference_starts[lane]),
+                static_cast<std::size_t>(reference_ends[lane]),
+                static_cast<std::size_t>(read_starts[lane]),
+                static_cast<std::size_t>(read_ends[lane])};
+        }
+    };
+    run_simd_groups(reads, reference, scoring, read_order, lanes,
+                    requested_threads, parallel, process_group,
+                    alignments, dp_seconds);
+}
+#endif
+
 void smith_waterman_simd_batch(const std::vector<Sequence>& reads,
                                const std::string& reference,
                                const Scoring& scoring,
                                std::vector<Alignment>& alignments,
-                               double& dp_seconds) {
+                               double& dp_seconds,
+                               std::size_t requested_threads,
+                               bool parallel) {
 #if defined(__aarch64__) || defined(__arm64__)
+    if (smith_waterman_simd8_supported(reads, reference, scoring)) {
+        smith_waterman_simd8_batch(
+            reads, reference, scoring, alignments, dp_seconds,
+            requested_threads, parallel);
+        return;
+    }
+
     constexpr std::size_t lanes = 4;
     const int32x4_t zero = vdupq_n_s32(0);
-    const std::size_t columns = reference.size() + 1;
+    std::vector<std::size_t> read_order(reads.size());
+    std::iota(read_order.begin(), read_order.end(), 0);
+    std::sort(read_order.begin(), read_order.end(),
+        [&reads](std::size_t lhs, std::size_t rhs) {
+            return reads[lhs].bases.size() < reads[rhs].bases.size();
+        });
+    const auto process_group = [&](std::size_t base) {
+        std::size_t lane_read_lengths[lanes];
+        const auto interleaved_bases = interleave_reads<std::uint32_t>(
+            reads, read_order.data() + base, lane_read_lengths);
+        const std::size_t max_read_length = interleaved_bases.size() / lanes;
+        const char* reference_bases = reference.data();
 
-    for (std::size_t base = 0; base + lanes <= reads.size(); base += lanes) {
-        std::size_t max_read_length = 0;
-        for (std::size_t lane = 0; lane < lanes; ++lane) {
-            max_read_length = std::max(max_read_length, reads[base + lane].bases.size());
+        struct Column {
+            int32x4_t score;
+            uint32x4_t read_start;
+            uint32x4_t reference_start;
+        };
+        const uint32x4_t coordinate_zero = vdupq_n_u32(0);
+        // A zero-score cell starts at its own coordinates. This also applies
+        // to the top and left boundaries so a diagonal can copy them directly.
+        std::vector<Column> row(reference.size());
+        for (std::size_t j = 0; j < row.size(); ++j) {
+            row[j] = {zero, coordinate_zero,
+                      vdupq_n_u32(static_cast<std::uint32_t>(j + 1))};
         }
-
-        std::vector<int32x4_t> previous(columns, zero), current(columns, zero);
-        std::vector<int32x4_t> previous_read_start(columns, zero);
-        std::vector<int32x4_t> previous_reference_start(columns, zero);
-        std::vector<int32x4_t> current_read_start(columns, zero);
-        std::vector<int32x4_t> current_reference_start(columns, zero);
         int32x4_t best_score = zero;
-        int32x4_t best_read_start = zero;
-        int32x4_t best_reference_start = zero;
-        int32x4_t best_read_end = zero;
-        int32x4_t best_reference_end = zero;
+        uint32x4_t best_read_start = coordinate_zero;
+        uint32x4_t best_reference_start = coordinate_zero;
+        uint32x4_t best_read_end = coordinate_zero;
+        uint32x4_t best_reference_end = coordinate_zero;
+        const int32x4_t match_score =
+            vdupq_n_s32(static_cast<std::int32_t>(scoring.match));
+        const int32x4_t mismatch_score =
+            vdupq_n_s32(static_cast<std::int32_t>(scoring.mismatch));
+        const int32x4_t gap_score =
+            vdupq_n_s32(static_cast<std::int32_t>(scoring.gap));
 
-        const auto dp_start = std::chrono::steady_clock::now();
         for (std::size_t i = 1; i <= max_read_length; ++i) {
-            current[0] = zero;
-            current_read_start[0] = vdupq_n_s32(static_cast<int32_t>(i));
-            current_reference_start[0] = zero;
-
-            for (std::size_t j = 1; j < columns; ++j) {
-                int32_t substitutions[lanes];
-                int32_t active_lanes[lanes];
-                for (std::size_t lane = 0; lane < lanes; ++lane) {
-                    const auto& read = reads[base + lane].bases;
-                    active_lanes[lane] = i <= read.size() ? -1 : 0;
-                    substitutions[lane] = i <= read.size()
-                        ? substitution_score(read[i - 1], reference[j - 1], scoring)
-                        : 0;
-                }
-
-                const int32x4_t diagonal = previous[j - 1];
-                const int32x4_t up = previous[j];
-                const int32x4_t left = current[j - 1];
-                const int32x4_t diagonal_score = vaddq_s32(
-                    diagonal, vld1q_s32(substitutions));
-                const int32x4_t up_score = vaddq_s32(up, vdupq_n_s32(scoring.gap));
-                const int32x4_t left_score = vaddq_s32(left, vdupq_n_s32(scoring.gap));
-                int32x4_t cell_score = vmaxq_s32(zero,
-                    vmaxq_s32(diagonal_score, vmaxq_s32(up_score, left_score)));
-                const int32x4_t active = vld1q_s32(active_lanes);
-                cell_score = vandq_s32(cell_score, active);
-
-                const int32x4_t positive = vcgtq_s32(cell_score, zero);
-                const int32x4_t choose_diagonal = vandq_s32(
-                    vceqq_s32(diagonal_score, cell_score), positive);
-                const int32x4_t choose_up = vandq_s32(
-                    vandq_s32(vceqq_s32(up_score, cell_score), positive),
-                    vmvnq_s32(choose_diagonal));
-                const int32x4_t choose_left = vandq_s32(
-                    vandq_s32(vceqq_s32(left_score, cell_score), positive),
-                    vmvnq_s32(vorrq_s32(choose_diagonal, choose_up)));
-
-                int32x4_t read_start = vdupq_n_s32(static_cast<int32_t>(i));
-                int32x4_t reference_start = vdupq_n_s32(static_cast<int32_t>(j));
-                const int32x4_t diagonal_read_start = vbslq_s32(
-                    vcgtq_s32(diagonal, zero), previous_read_start[j - 1],
-                    vdupq_n_s32(static_cast<int32_t>(i - 1)));
-                const int32x4_t diagonal_reference_start = vbslq_s32(
-                    vcgtq_s32(diagonal, zero), previous_reference_start[j - 1],
-                    vdupq_n_s32(static_cast<int32_t>(j - 1)));
-                read_start = vbslq_s32(choose_diagonal, diagonal_read_start, read_start);
-                reference_start = vbslq_s32(
-                    choose_diagonal, diagonal_reference_start, reference_start);
-                read_start = vbslq_s32(
-                    choose_up, previous_read_start[j], read_start);
-                reference_start = vbslq_s32(
-                    choose_up, previous_reference_start[j], reference_start);
-                read_start = vbslq_s32(choose_left, current_read_start[j - 1], read_start);
-                reference_start = vbslq_s32(
-                    choose_left, current_reference_start[j - 1], reference_start);
-
-                current[j] = cell_score;
-                current_read_start[j] = read_start;
-                current_reference_start[j] = reference_start;
-
-                const int32x4_t new_best = vcgtq_s32(cell_score, best_score);
-                best_score = vbslq_s32(new_best, cell_score, best_score);
-                best_read_start = vbslq_s32(new_best, read_start, best_read_start);
-                best_reference_start = vbslq_s32(
-                    new_best, reference_start, best_reference_start);
-                best_read_end = vbslq_s32(
-                    new_best, vdupq_n_s32(static_cast<int32_t>(i)), best_read_end);
-                best_reference_end = vbslq_s32(
-                    new_best, vdupq_n_s32(static_cast<int32_t>(j)), best_reference_end);
+            const uint32x4_t read_end =
+                vdupq_n_u32(static_cast<std::uint32_t>(i));
+            Column left{zero, read_end, coordinate_zero};
+            Column diagonal{zero, vdupq_n_u32(static_cast<std::uint32_t>(i - 1)),
+                            coordinate_zero};
+            std::int32_t active_lane_values[lanes];
+            for (std::size_t lane = 0; lane < lanes; ++lane) {
+                active_lane_values[lane] = i <= lane_read_lengths[lane] ? -1 : 0;
             }
-            previous.swap(current);
-            previous_read_start.swap(current_read_start);
-            previous_reference_start.swap(current_reference_start);
-        }
-        dp_seconds += std::chrono::duration<double>(
-            std::chrono::steady_clock::now() - dp_start).count();
+            const int32x4_t active = vld1q_s32(active_lane_values);
+            const uint32x4_t read_base_lanes = vld1q_u32(
+                interleaved_bases.data() + (i - 1) * lanes);
 
-        int32_t scores[lanes], read_starts[lanes], reference_starts[lanes];
-        int32_t read_ends[lanes], reference_ends[lanes];
+            // Overwrite each column after saving its previous-row state.
+            for (std::size_t j = 0; j < row.size(); ++j) {
+                const uint32x4_t match_mask = vceqq_u32(read_base_lanes,
+                    vdupq_n_u32(static_cast<unsigned char>(reference_bases[j])));
+                const int32x4_t substitution =
+                    vbslq_s32(match_mask, match_score, mismatch_score);
+                const Column up = row[j];
+                const int32x4_t diagonal_score = vaddq_s32(diagonal.score, substitution);
+                const int32x4_t up_score = vaddq_s32(up.score, gap_score);
+                const int32x4_t left_score = vaddq_s32(left.score, gap_score);
+                const int32x4_t cell_score = vandq_s32(active,
+                    vmaxq_s32(zero, vmaxq_s32(diagonal_score, vmaxq_s32(up_score, left_score))));
+
+                const uint32x4_t positive = vcgtq_s32(cell_score, zero);
+                const uint32x4_t choose_diagonal = vceqq_s32(diagonal_score, cell_score);
+                const uint32x4_t choose_up = vceqq_s32(up_score, cell_score);
+                const uint32x4_t reference_end =
+                    vdupq_n_u32(static_cast<std::uint32_t>(j + 1));
+                const uint32x4_t read_start = vbslq_u32(positive,
+                    vbslq_u32(choose_diagonal, diagonal.read_start,
+                        vbslq_u32(choose_up, up.read_start, left.read_start)), read_end);
+                const uint32x4_t reference_start = vbslq_u32(positive,
+                    vbslq_u32(choose_diagonal, diagonal.reference_start,
+                        vbslq_u32(choose_up, up.reference_start, left.reference_start)),
+                    reference_end);
+
+                left = {cell_score, read_start, reference_start};
+                row[j] = left;
+                diagonal = up;
+
+                const uint32x4_t new_best = vcgtq_s32(cell_score, best_score);
+                best_score = vbslq_s32(new_best, cell_score, best_score);
+                best_read_start = vbslq_u32(new_best, read_start, best_read_start);
+                best_reference_start = vbslq_u32(new_best, reference_start, best_reference_start);
+                best_read_end = vbslq_u32(new_best, read_end, best_read_end);
+                best_reference_end = vbslq_u32(new_best, reference_end, best_reference_end);
+            }
+        }
+
+        std::int32_t scores[lanes];
+        std::uint32_t read_starts[lanes], reference_starts[lanes];
+        std::uint32_t read_ends[lanes], reference_ends[lanes];
         vst1q_s32(scores, best_score);
-        vst1q_s32(read_starts, best_read_start);
-        vst1q_s32(reference_starts, best_reference_start);
-        vst1q_s32(read_ends, best_read_end);
-        vst1q_s32(reference_ends, best_reference_end);
+        vst1q_u32(read_starts, best_read_start);
+        vst1q_u32(reference_starts, best_reference_start);
+        vst1q_u32(read_ends, best_read_end);
+        vst1q_u32(reference_ends, best_reference_end);
         for (std::size_t lane = 0; lane < lanes; ++lane) {
-            alignments[base + lane] = Alignment{
+            const std::size_t read_index = read_order[base + lane];
+            alignments[read_index] = Alignment{
                 scores[lane],
                 static_cast<std::size_t>(reference_starts[lane]),
                 static_cast<std::size_t>(reference_ends[lane]),
                 static_cast<std::size_t>(read_starts[lane]),
                 static_cast<std::size_t>(read_ends[lane])};
         }
-    }
-
-    // Process fewer than four remaining reads with the scalar reference.
-    const std::size_t remainder = reads.size() - reads.size() % lanes;
-    for (std::size_t i = remainder; i < reads.size(); ++i) {
-        alignments[i] = smith_waterman_rolling(
-            reads[i].bases, reference, scoring, dp_seconds);
-    }
+    };
+    run_simd_groups(reads, reference, scoring, read_order, lanes,
+                    requested_threads, parallel, process_group,
+                    alignments, dp_seconds);
 #else
     (void)reads;
     (void)reference;
     (void)scoring;
     (void)alignments;
     (void)dp_seconds;
-    throw std::runtime_error("--mode simd je dostupan samo na ARM64 procesorima sa NEON podrškom");
+    (void)requested_threads;
+    (void)parallel;
+    throw std::runtime_error(
+        "--mode simd i --mode simd-omp dostupni su samo na ARM64 procesorima sa NEON podrškom");
 #endif
 }
 
@@ -918,7 +1760,7 @@ std::string csv_escape(const std::string& value) {
 void print_usage(std::ostream& out) {
     out << "Upotreba: sw_mapper --reference ref.fa --reads reads.fa [opcije]\n"
            "Opcije:\n"
-           "  --mode auto|full|rolling|trace|wavefront|simd|batch   način poravnanja\n"
+           "  --mode auto|full|rolling|trace|wavefront|simd|simd-omp|simd-wavefront|batch   način poravnanja\n"
            "  --threads N                   broj radnika (0 = automatski)\n"
            "  --tile-rows N                 redovi po pločici (0 = automatski)\n"
            "  --tile-columns N              kolone po pločici, višekratnik 4 (0 = automatski)\n"
@@ -989,9 +1831,11 @@ Options parse_options(int argc, char** argv) {
     if (options.mode != "auto" && options.mode != "full" &&
         options.mode != "rolling" &&
         options.mode != "trace" && options.mode != "wavefront" &&
-        options.mode != "simd" && options.mode != "batch") {
+        options.mode != "simd" && options.mode != "simd-omp" &&
+        options.mode != "simd-wavefront" &&
+        options.mode != "batch") {
         throw std::runtime_error(
-            "--mode mora biti auto, full, rolling, trace, wavefront, simd ili batch");
+            "--mode mora biti auto, full, rolling, trace, wavefront, simd, simd-omp, simd-wavefront ili batch");
     }
     if (options.mode == "wavefront" &&
         (options.tile_columns != 0 && options.tile_columns % 4 != 0)) {
@@ -1021,22 +1865,56 @@ int main(int argc, char** argv) {
             const std::size_t worker_count = options.threads == 0
                 ? std::max<std::size_t>(1, std::thread::hardware_concurrency())
                 : options.threads;
-            // A small group of reads can underuse a large batch pool. In that
-            // case, process each read with wavefront parallelism; larger groups
-            // get better throughput from one shared batch pool.
+            // Large read batches use inter-read SIMD. Small groups of long reads
+            // can instead combine SIMD inside each read with tiled OpenMP tasks.
+            // Keep the other shapes on the existing wavefront or batch paths.
             const std::size_t small_batch_limit =
                 std::max<std::size_t>(1, worker_count / 4);
             const bool use_wavefront = reads.size() == 1 ||
                 (reads.size() > 1 && reads.size() <= small_batch_limit);
-            mode = use_wavefront ? "wavefront" : "batch";
+            bool use_simd_openmp = false;
+            bool use_simd_wavefront = false;
+#if defined(__aarch64__) || defined(__arm64__)
+            const std::size_t simd_workers = options.threads == 0
+                ? static_cast<std::size_t>(omp_get_max_threads())
+                : options.threads;
+            const std::size_t minimum_simd_groups = std::max<std::size_t>(8, simd_workers);
+            const std::size_t simd_lanes =
+                smith_waterman_simd8_supported(reads, reference, options.scoring) ? 8 : 4;
+            use_simd_openmp = reads.size() / simd_lanes >= minimum_simd_groups;
+            use_simd_wavefront = !reads.empty() &&
+                reads.size() <= small_batch_limit && reference.size() >= 20'000 &&
+                std::all_of(reads.begin(), reads.end(), [&](const Sequence& read) {
+                    return read.bases.size() >= 512 &&
+                        smith_waterman_simd_wavefront_score_safe(
+                            read.bases, reference, options.scoring);
+                });
+#endif
+            if (use_simd_openmp) mode = "simd-omp";
+            else if (use_simd_wavefront) mode = "simd-wavefront";
+            else mode = use_wavefront ? "wavefront" : "batch";
         }
         std::vector<Alignment> alignments(reads.size());
         double dp_seconds = 0.0;
 
         const auto start = std::chrono::steady_clock::now();
-        if (mode == "simd") {
+        if (mode == "simd-wavefront") {
+#if defined(__aarch64__) || defined(__arm64__)
+            smith_waterman_simd_wavefront_batch(
+                reads, reference, options.scoring, options.threads,
+                options.tile_rows, options.tile_columns,
+                alignments, dp_seconds);
+#else
+            for (std::size_t i = 0; i < reads.size(); ++i) {
+                alignments[i] = smith_waterman_wavefront(
+                    reads[i].bases, reference, options.scoring, options.threads,
+                    options.tile_rows, options.tile_columns, dp_seconds);
+            }
+#endif
+        } else if (mode == "simd" || mode == "simd-omp") {
             smith_waterman_simd_batch(
-                reads, reference, options.scoring, alignments, dp_seconds);
+                reads, reference, options.scoring, alignments, dp_seconds,
+                options.threads, mode == "simd-omp");
         } else if (mode == "batch") {
             smith_waterman_parallel_batch(
                 reads, reference, options.scoring, options.threads,

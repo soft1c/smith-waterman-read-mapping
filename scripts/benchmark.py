@@ -8,7 +8,13 @@ import statistics
 import subprocess
 
 
-def run(binary: pathlib.Path, reference: pathlib.Path, reads: pathlib.Path, mode: str):
+def run(
+    binary: pathlib.Path,
+    reference: pathlib.Path,
+    reads: pathlib.Path,
+    mode: str,
+    threads: int,
+):
     process = subprocess.run(
         [
             str(binary),
@@ -18,6 +24,8 @@ def run(binary: pathlib.Path, reference: pathlib.Path, reads: pathlib.Path, mode
             str(reads),
             "--mode",
             mode,
+            "--threads",
+            str(threads),
         ],
         capture_output=True,
         text=True,
@@ -30,29 +38,44 @@ def run(binary: pathlib.Path, reference: pathlib.Path, reads: pathlib.Path, mode
 
 
 def main() -> None:
+    available_modes = (
+        "rolling", "trace", "simd", "simd-omp", "simd-wavefront", "batch", "auto"
+    )
+    default_modes = ("rolling", "trace", "simd", "simd-omp", "batch", "auto")
     parser = argparse.ArgumentParser()
     parser.add_argument("--binary", required=True, type=pathlib.Path)
     parser.add_argument("--reference", required=True, type=pathlib.Path)
     parser.add_argument("--reads", required=True, type=pathlib.Path)
     parser.add_argument("--repeats", type=int, default=7)
+    parser.add_argument("--threads", type=int, default=0)
+    parser.add_argument(
+        "--modes", nargs="+", choices=available_modes, default=default_modes
+    )
     args = parser.parse_args()
 
     if args.repeats <= 0:
         parser.error("repeats must be positive")
+    if args.threads < 0:
+        parser.error("threads must be non-negative")
+    if "rolling" not in args.modes:
+        parser.error("--modes must include rolling as the correctness baseline")
     binary = args.binary.resolve()
     reference = args.reference.resolve()
     reads = args.reads.resolve()
 
-    modes = ("rolling", "trace", "simd", "batch")
-    outputs = {mode: run(binary, reference, reads, mode)[0] for mode in modes}
-    if any(outputs[mode] != outputs["rolling"] for mode in modes[1:]):
+    modes = tuple(args.modes)
+    outputs = {
+        mode: run(binary, reference, reads, mode, args.threads)[0]
+        for mode in modes
+    }
+    if any(output != outputs["rolling"] for output in outputs.values()):
         raise SystemExit(
-            "ERROR: rolling, trace, SIMD, and batch CSV outputs differ")
-    print("correctness=exact (rolling, trace, SIMD, and batch CSV outputs match)")
+            "ERROR: one or more mode CSV outputs differ from rolling")
+    print("correctness=exact (all mode CSV outputs match rolling)")
 
     # Warm up each path before recording measurements.
     for mode in modes:
-        run(binary, reference, reads, mode)
+        run(binary, reference, reads, mode, args.threads)
 
     times = {mode: [] for mode in modes}
     gcups = {mode: [] for mode in modes}
@@ -60,7 +83,7 @@ def main() -> None:
         offset = repeat % len(modes)
         run_order = modes[offset:] + modes[:offset]
         for mode in run_order:
-            _, seconds, rate = run(binary, reference, reads, mode)
+            _, seconds, rate = run(binary, reference, reads, mode, args.threads)
             times[mode].append(seconds)
             gcups[mode].append(rate)
 
@@ -71,8 +94,9 @@ def main() -> None:
             f"median_GCUPS={statistics.median(gcups[mode]):.3f} "
             f"runs=" + ",".join(f"{value:.6f}" for value in times[mode])
         )
-    for mode in modes[1:]:
-        print(f"speedup_rolling_over_{mode}={medians['rolling'] / medians[mode]:.3f}x")
+    for mode in modes:
+        if mode != "rolling":
+            print(f"speedup_rolling_over_{mode}={medians['rolling'] / medians[mode]:.3f}x")
 
 
 if __name__ == "__main__":

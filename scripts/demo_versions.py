@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
 """Build and run every recorded Smith-Waterman iteration on the same FASTA input.
 
-Historical versions are compiled from their Git commits without checking them
-out. The v1.7 batch candidate and final auto dispatcher are compiled from the
-current working-tree source because those iterations have no Git tags.
+Recorded versions are compiled from Git without checking them out. The
+final-auto and final-simd-omp aliases build the current working tree.
 """
 
 import argparse
@@ -29,8 +28,10 @@ VERSIONS = (
     ("v1.4.0", "v1.4.0", "trace"),
     ("v1.5.0", "v1.5.0", "wavefront"),
     ("v1.6.0", "v1.6.0", "wavefront"),
-    ("v1.7.0-batch", "working-tree", "batch"),
+    ("v1.7.0-batch", "538379f", "batch"),
+    ("v2.0.0", "v2.0.0", "auto"),
     ("final-auto", "working-tree", "auto"),
+    ("final-simd-omp", "working-tree", "simd-omp"),
 )
 BUILD_FLAGS = ("-O3", "-DNDEBUG", "-g", "-std=c++17", "-pthread")
 
@@ -80,7 +81,20 @@ def build_versions(build_dir, compiler, versions):
         source_path = version_dir / "main.cpp"
         source_path.write_text(source_for(revision))
         binary_path = binary_root / f"sw_mapper-{label}"
-        command = [compiler_path, *BUILD_FLAGS, str(source_path), "-o", str(binary_path)]
+        command = [compiler_path, *BUILD_FLAGS]
+        if revision in ("working-tree", "v2.0.0"):
+            if platform.system() == "Darwin":
+                omp_prefix = pathlib.Path(run_text(["brew", "--prefix", "libomp"]))
+                command.extend(
+                    ["-Xclang", "-fopenmp", "-isystem", str(omp_prefix / "include")]
+                )
+                openmp_link = [str(omp_prefix / "lib/libomp.dylib")]
+            else:
+                command.append("-fopenmp")
+                openmp_link = []
+        else:
+            openmp_link = []
+        command.extend([str(source_path), "-o", str(binary_path), *openmp_link])
         print(f"BUILD {label} ({revision}, {mode})", flush=True)
         completed = subprocess.run(command, cwd=ROOT, capture_output=True, text=True)
         (version_dir / "build.stdout.txt").write_text(completed.stdout)
@@ -98,7 +112,7 @@ def build_versions(build_dir, compiler, versions):
                 f"platform={platform.platform()}",
                 f"compiler={run_text([compiler_path, '--version']).splitlines()[0]}",
                 f"flags={' '.join(BUILD_FLAGS)}",
-                "historical versions use Git sources; v1.7.0-batch and final-auto use the working tree",
+                "recorded versions use Git sources; final-auto and final-simd-omp use the working tree",
                 "",
             ]
         )
@@ -108,7 +122,7 @@ def build_versions(build_dir, compiler, versions):
 
 def parse_metrics(stderr, wall_seconds):
     app = re.search(
-        r"\bmode=(\w+)(?: requested_mode=auto)? reads=(\d+) "
+        r"\bmode=([\w-]+)(?: requested_mode=auto)? reads=(\d+) "
         r"reference_length=(\d+) seconds=([0-9.]+) "
         r"dp_seconds=([0-9.]+) GCUPS=([0-9.]+)",
         stderr,
@@ -203,7 +217,7 @@ def run_versions(metadata, reference, reads, output_dir, scoring, threads, repea
                 "--mismatch", str(scoring[1]),
                 "--gap", str(scoring[2]),
             ]
-            if mode in ("wavefront", "batch", "auto"):
+            if mode in ("wavefront", "batch", "auto", "simd-omp"):
                 command.extend(("--threads", str(threads)))
 
             print(f"RUN {label} {repeat}/{repeats}: {shlex.join(command)}", flush=True)
