@@ -30,6 +30,7 @@ VERSIONS = (
     ("v1.6.0", "v1.6.0", "wavefront"),
     ("v1.7.0-batch", "538379f", "batch"),
     ("v2.0.0", "v2.0.0", "auto"),
+    ("v2.1.0", "v2.1.0", "auto"),
     ("final-auto", "working-tree", "auto"),
     ("final-simd-omp", "working-tree", "simd-omp"),
 )
@@ -82,7 +83,7 @@ def build_versions(build_dir, compiler, versions):
         source_path.write_text(source_for(revision))
         binary_path = binary_root / f"sw_mapper-{label}"
         command = [compiler_path, *BUILD_FLAGS]
-        if revision in ("working-tree", "v2.0.0"):
+        if revision in ("working-tree", "v2.0.0", "v2.1.0"):
             if platform.system() == "Darwin":
                 omp_prefix = pathlib.Path(run_text(["brew", "--prefix", "libomp"]))
                 command.extend(

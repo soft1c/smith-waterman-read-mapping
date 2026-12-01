@@ -4,14 +4,14 @@ Početni C++ projekat za temu **P21: Sequence Alignment and Read Mapping**. Prog
 
 ## Implementacije
 
-- `auto` (podrazumijevani režim): na ARM64 bira `simd-omp` za velike batch-e. Za mali batch dugih readova bira `simd-wavefront` kada su readovi najmanje 512 bp, referenca najmanje 20 kbp i 16-bitni score siguran. Ostali ulazi idu kroz `wavefront` ili `batch`.
+- `auto` (podrazumijevani režim): na ARM64 koristi OpenMP i NEON. Bira `simd-omp` za paralelizam između readova ili `simd-wavefront` kada raspoređivanje pločica može bolje popuniti niti. Na drugim arhitekturama bira `wavefront` ili `batch`.
 - `full`: direktna Smith–Waterman DP matrica. Jednostavna referentna verzija, sa `O(nm)` memorije po read-u.
 - `rolling`: ista rekurencija, ali čuva samo prethodni i trenutni red DP matrice. Ovo je sekvencijalna memorijska optimizacija i koristi `O(m)` memorije po read-u.
 - `trace`: rolling score redovi uz 2-bitni smjer za svaku DP ćeliju; početne koordinate se dobiju naknadnim traceback prolazom. Time se izbjegava propagiranje koordinata kroz svaku ćeliju, uz `O(nm)` bitova traceback memorije.
 - `wavefront`: tiled wavefront Smith–Waterman za paralelno računanje jednog read-a na više CPU threadova. Pločica ulazi u bounded ready queue čim završe njene sjeverna i zapadna zavisnost; rezultat i traceback smjerovi su isti kao u `trace` modu.
 - `batch`: persistent worker pool dijeli nezavisne readove između CPU threadova, a svaki worker računa svoj read `trace` kernelom. Ovo izbjegava pokretanje wavefront worker grupe za svaki kratki read.
 - `simd`: ARM NEON inter-sequence SIMD. Sigurna 16-bitna putanja obrađuje osam readova jednom 128-bitnom instrukcijom; duže sekvence ili veći scoring koriste 32-bitni kernel od četiri lane-a. Read-ovi se prije grupisanja sortiraju po dužini, a njihove baze se transponuju u lane raspored radi vektorizovanog poređenja.
-- `simd-omp`: hibridni ARM NEON + OpenMP režim. OpenMP raspoređuje grupe od osam readova kada score i koordinate stanu u 16 bita, odnosno grupe od četiri reada na 32-bitnoj putanji. Readovi iz nepotpune grupe idu kroz skalarni `rolling` u istom OpenMP redu poslova.
+- `simd-omp`: hibridni ARM NEON + OpenMP režim. OpenMP raspoređuje grupe od osam readova kada score i koordinate stanu u 16 bita, odnosno grupe od četiri reada na 32-bitnoj putanji. Nepotpuna grupa koristi isti SIMD kernel uz maskirane lane-ove.
 - `simd-wavefront`: hibrid za jedan ili nekoliko dugih readova. Readovi se obrađuju u paralelnim OpenMP timovima koji dijele istu read-only referencu; unutar svakog read-a taskovi raspoređuju pločice po sjevernim i zapadnim zavisnostima. NEON računa osam anti-dijagonalnih ćelija sa sigurnim 16-bitnim scoreom, a četiri ćelije sa 32-bitnim scoreom u ostalim slučajevima. Traceback smjerovi ostaju zapakovani po 2 bita. Broj paralelnih readova je ograničen da traceback matrice koriste najviše približno 512 MiB zajedno.
 
 ## Verzije algoritma
@@ -25,6 +25,7 @@ Početni C++ projekat za temu **P21: Sequence Alignment and Read Mapping**. Prog
 - **v1.6.0 — `wavefront`**: uklonjene globalne barijere između anti-dijagonala; pločice se pokreću čim se završe njihovi preduslovi.
 - **v1.7.0 — `batch`**: nezavisni readovi se raspoređuju na jedan pool threadova, uz `trace` računanje po readu. Snimak ove iteracije je commit `538379f`.
 - **v2.0.0 — OpenMP + SIMD**: `simd-omp` raspoređuje grupe readova preko OpenMP-a i računa ih ARM NEON-om uz jedan DP red po grupi. `simd-wavefront` raspoređuje pločice preko OpenMP taskova i vektorizuje ćelije unutar poravnanja. `auto` bira režim prema obliku ulaza.
+- **v2.1.0 — završni `auto` na ARM64**: automatski izbor koristi OpenMP i NEON za svaki oblik ulaza. Paralelizam ide između grupa readova ili preko readova i pločica. Za široke 32-bitne batch ulaze može čuvati DP stanje po dužini reada.
 
 Ove verzije označavaju algoritamske varijante; `full`, `rolling` i `simd` su već prisutni u početnom Git commitu. `simd` obrađuje više read-ova zajedno i zato nije dio single-read serije.
 
@@ -32,7 +33,7 @@ Detaljan govorni tekst, objašnjenje bottleneckova i pitanja za odbranu su u [pr
 
 Apple CPU profili i rezultati single-read iteracija v1.1.0–v1.6.0 su u [profiling izvještaju](docs/profiling-v1.1.0.md). Na testiranom read-u od 10 kbp, uklanjanje wavefront barijera u v1.6.0 je oko 1.25× brže od v1.5.0. Izvještaj sadrži i sweep tile dimenzija te memorijski svjesne automatske postavke. `sample` profil ne daje hardverske brojače za memorijske stallove; za Instruments trace potreban je puni Xcode, dok je na ovoj mašini dostupan samo Command Line Tools.
 
-`auto` bira `simd-omp` za dovoljno veliki ARM64 batch, `simd-wavefront` za mali batch dugih readova sa sigurnim 16-bitnim scoreom, a `wavefront` ili `batch` za ostale oblike ulaza. Ranije poređenje bez fused kernela izmjerilo je 0,393 s za wavefront i 1,027 s za batch na četiri 10 kbp read-a; aktuelni `simd-wavefront`/`auto` rezultati su u tabeli ispod. Stariji wavefront/batch RSS podaci su u [Apple sample sažetku](docs/apple-profiler-samples/README.md).
+Ranije poređenje izmjerilo je 0,393 s za wavefront i 1,027 s za batch na četiri 10 kbp read-a. Stariji wavefront i batch RSS podaci su u [Apple sample sažetku](docs/apple-profiler-samples/README.md).
 
 Tabela wall/DP vremena, GCUPS-a, CPU zauzeća, peak RSS-a, VM brojača i profiler wait uzoraka za v1.0.0–v1.7.0 je u [Apple sample sažetku](docs/apple-profiler-samples/README.md).
 
@@ -58,7 +59,7 @@ Na Linuxu CMake obično sam pronađe OpenMP koji dolazi uz GCC; ako je OpenMP in
 
 ## Pokretanje svih iteracija za prezentaciju
 
-`scripts/demo_versions.py` kompajlira i pokreće v1.0–v2.0 nad istim FASTA fajlovima i scoring parametrima. Snimljene verzije uzima iz Gita bez promjene trenutne grane. Opcije `final-auto` i `final-simd-omp` grade trenutni `src/main.cpp`.
+`scripts/demo_versions.py` kompajlira i pokreće v1.0–v2.1 nad istim FASTA fajlovima i scoring parametrima. Snimljene verzije uzima iz Gita bez promjene trenutne grane. Opcije `final-auto` i `final-simd-omp` grade trenutni `src/main.cpp`.
 
 Za uporedivi benchmark iz izvještaja prvo napravi fiksni ulaz:
 
@@ -93,7 +94,7 @@ scripts/run_version.sh v1.4.0 \
   build/presentation-data/reference.fa build/presentation-data/reads.fa
 ```
 
-Zamijeni `v1.4.0` s oznakom željene verzije. `v2.0.0` koristi `auto` iz Git taga, a `v1.7.0-batch` pokreće `batch` iz commita `538379f`. Za radni kod koristi `final-auto` ili `final-simd-omp`. Bash helper ispisuje CSV rezultate i `/usr/bin/time -l` log. Python runner zapisuje CSV po verziji, parsira CPU i RSS podatke i pravi zbirni CSV.
+Zamijeni `v1.4.0` s oznakom željene verzije. `v2.1.0` koristi završni `auto` iz Git taga, a `v1.7.0-batch` pokreće `batch` iz commita `538379f`. Za radni kod koristi `final-auto` ili `final-simd-omp`. Bash helper ispisuje CSV rezultate i `/usr/bin/time -l` log. Python runner zapisuje CSV po verziji, parsira CPU i RSS podatke i pravi zbirni CSV.
 
 Samo build bez pokretanja:
 
@@ -117,7 +118,9 @@ Kasnije pokreni već izgrađene binarne fajlove sa drugim ulazima uz `--run-only
 ./build/sw_mapper --reference examples/reference.fa --reads examples/reads.fa --mode simd-wavefront --threads 0
 ```
 
-Za `wavefront`, `batch`, `simd-omp` i `simd-wavefront`, `--threads 0` bira broj radnika automatski. `auto` bira `simd-omp` ako ima najmanje osam punih SIMD grupa i barem jednu grupu po traženoj OpenMP niti. Broj grupa računa prema širini dostupne putanje (8 ili 4 readova). Za `simd-wavefront` traži referencu od najmanje 20 kbp, readove od najmanje 512 bp, siguran 16-bitni score i batch veličine do četvrtine broja radnika. `--tile-rows` i `--tile-columns` važe za oba wavefront režima: obični wavefront podrazumijevano bira 8/16/64 redova; SIMD wavefront bira 32/64/128/192 prema dužini read-a. SIMD wavefront koristi 2048 kolona za readove do 512 bp, 1024 za duže readove uz reference kraće od 200 kbp, i 4096 za duže readove uz reference od 200 kbp naviše. Ručno zadana širina mora biti višekratnik broja 4. Ostali mali ulazi idu kroz `wavefront`, a veće grupe kroz `batch`.
+Za `wavefront`, `batch`, `simd-omp` i `simd-wavefront`, `--threads 0` bira broj radnika automatski. Na ARM64 `auto` koristi `simd-wavefront` za referencu od najmanje 20 kbp i readove od najmanje 32 bp kada ima malo SIMD grupa u odnosu na broj dostupnih niti. Granica je četvrtina niti za kraće readove ili polovina za readove od najmanje 512 bp, uz najmanje jednu grupu. Jedan dugi read koristi `simd-wavefront` i sa jednom niti. Ostali ulazi koriste `simd-omp`, čiji broj aktivnih niti zavisi od broja grupa.
+
+`--tile-rows` i `--tile-columns` važe za oba wavefront režima. Obični wavefront podrazumijevano bira 8/16/64 redova, a SIMD wavefront 8/32/64/128/192 prema dužini read-a. SIMD wavefront koristi 2048 kolona za readove do 512 bp, 1024 za duže readove uz reference kraće od 200 kbp, i 4096 za duže readove uz reference od 200 kbp naviše. Ručno zadana širina mora biti višekratnik broja 4.
 
 Opcije bodovanja:
 
@@ -143,7 +146,7 @@ Izlazi se čuvaju u navedenom direktoriju. Uzorkovanje je sistemsko, pa je najbo
 
 ## Poređenje i mjerenje
 
-`batch` znači da svaki radnik uzme drugi read i sam ga računa sekvencijalnim `trace` kernelom. `wavefront` dijeli pločice jednog read-a između radnika. `simd-wavefront` raspoređuje mali broj readova u OpenMP timove; unutar read-a taskovi dijele rubne scoreove, a NEON računa 8×16-bitne ili 4×32-bitne ćelije po vektoru. Timovi čitaju istu referencu iz zajedničke memorije. `auto` koristi ovaj put za mali batch dugih readova, `simd-omp` za velike grupe, a inače bira wavefront ili batch prema obliku posla.
+`batch` znači da svaki radnik uzme drugi read i sam ga računa sekvencijalnim `trace` kernelom. `wavefront` dijeli pločice jednog read-a između radnika. `simd-wavefront` raspoređuje readove u OpenMP timove. Unutar read-a taskovi dijele rubne scoreove, a NEON računa 8×16-bitne ili 4×32-bitne ćelije po vektoru. Timovi čitaju istu referencu iz zajedničke memorije.
 
 `auto`, `full`, `rolling`, `trace`, `wavefront`, `simd`, `simd-omp`, `simd-wavefront` i `batch` trebaju dati identične score-ove i koordinate. `simd-wavefront` koristi 8-lane 16-bitni ili 4-lane 32-bitni NEON score, pa zadržava SIMD i kod višeg scoringa. `full` koristi mnogo memorije, pa ga pokreći samo nad malim ulazima. Za batch poređenje pokreni:
 
@@ -204,7 +207,11 @@ SIMD je na ovom konkretnom batchu bio **5.04× brži** od rolling verzije. Batch
 
 ### SIMD + OpenMP poređenje
 
-OpenMP niti čitaju istu referencu i upisuju rezultate u različite elemente izlaznog vektora. Svaka SIMD grupa ima svoj DP buffer. Kernel čuva samo jedan red scoreova i početnih koordinata. Prije upisa kolone sačuva staru vrijednost za narednu dijagonalu, a lijevu ćeliju nosi kroz petlju. Time se DP buffer smanjuje sa šest na tri 128-bitna vektora po koloni. Baze readova se unaprijed slažu po lane-ovima pa NEON na obje putanje vektorski radi i poređenje baza. Dinamički OpenMP raspored prvo nudi duže poslove, uključujući pojedinačne readove iz nepotpune grupe.
+OpenMP niti čitaju istu referencu i upisuju rezultate u različite elemente izlaznog vektora. Svaka SIMD grupa ima svoj DP buffer. Kernel čuva jedan red ili kolonu scoreova i početnih koordinata, sa tri 128-bitna vektora po poziciji. Prije prepisivanja ćelije sačuva njenu staru vrijednost za narednu dijagonalu. Baze readova se unaprijed slažu po lane-ovima pa NEON vektorski radi i poređenje baza. Dinamički OpenMP raspored prvo nudi duže grupe.
+
+Na prezentacijskom ulazu od 100 kbp i 800 × 160 bp, uz automatski broj niti, v2.1.0 je trajala 0,491 s prema 0,911 s za v2.0.0. Medijane tri Release mjerenja na Apple M5 Pro dale su isti CSV. Medijana peak RSS-a pala je sa 86,17 MiB na 3,81 MiB. Dužina DP buffera u tom ulazu prati 160 pozicija reada umjesto 100.000 pozicija reference. Sa četiri niti oba izdanja su bila oko 1,88 s uz raspored DP-a po redovima.
+
+Sljedeća tabela bilježi uvođenje kernela za v2.0.0.
 
 Tabela prikazuje medijane sedam Release mjerenja na Apple M5 Pro sa četiri niti, poslije zagrijavanja. Obje verzije `simd-omp` i `batch` dale su CSV identičan režimu `rolling`. Ulazi su generisani skriptom `generate_benchmark.py` sa sjemenom 21021 i pet supstitucija.
 

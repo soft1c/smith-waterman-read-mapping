@@ -8,7 +8,7 @@ Usage:
 
 VERSION is one of:
   v1.0.0 v1.1.0 v1.2.0 v1.3.0 v1.4.0 v1.5.0 v1.6.0
-  v1.7.0-batch v2.0.0 final-auto final-simd-omp
+  v1.7.0-batch v2.0.0 v2.1.0 final-auto final-simd-omp
 
 The script compiles that C++ source with Apple clang, runs it with the default
 scoring (match=2, mismatch=-1, gap=-2), and records CSV plus /usr/bin/time -l
@@ -41,7 +41,7 @@ case "$version" in
   v1.2.0|v1.3.0|v1.4.0) revision="$version"; mode="trace" ;;
   v1.5.0|v1.6.0) revision="$version"; mode="wavefront" ;;
   v1.7.0-batch) revision="538379f"; mode="batch" ;;
-  v2.0.0) revision="v2.0.0"; mode="auto" ;;
+  v2.0.0|v2.1.0) revision="$version"; mode="auto" ;;
   final-auto) revision="working-tree"; mode="auto" ;;
   final-simd-omp) revision="working-tree"; mode="simd-omp" ;;
   *) usage >&2; exit 2 ;;
@@ -67,7 +67,7 @@ else
   git -C "$project_root" show "$revision:src/main.cpp" > "$source_file"
 fi
 
-if [[ "$revision" == "working-tree" || "$revision" == "v2.0.0" ]]; then
+if [[ "$revision" == "working-tree" || "$revision" == "v2.0.0" || "$revision" == "v2.1.0" ]]; then
   omp_prefix="$(brew --prefix libomp)"
   clang++ -O3 -DNDEBUG -g -std=c++17 -pthread \
     -Xclang -fopenmp -isystem "$omp_prefix/include" \

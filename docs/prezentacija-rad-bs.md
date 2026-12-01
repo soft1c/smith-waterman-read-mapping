@@ -24,9 +24,9 @@ Profil v1.5 je pokazao da coordinator dio vremena čeka da se završi cijela ant
 
 Zatim sam pogledao oblik glavnog benchmarka: 800 kratkih readova prema istoj referenci. Za taj ulaz je prirodnije paralelizovati različite readove nego svako kratko poravnanje posebno. V1.7 uvodi jedan zajednički batch worker pool. Svaki radnik uzima sljedeći read i računa ga trace kernelom. Pet mjerenja dalo je medijanu od 0,944 sekunde i 13,55 milijardi ćelija u sekundi, odnosno GCUPS. To je oko 2,6 puta brže od ranijeg v1.6 rezultata na tom workloadu. Peak RSS je porastao na oko 99 MiB jer više radnika istovremeno drži traceback buffere.
 
-U režimu `simd-omp` OpenMP raspoređuje grupe readova između niti. Niti dijele jednu read-only referencu, a svaka grupa ima vlastiti DP buffer i upisuje rezultate na svoja mjesta u izlazu. NEON vektorizuje poređenje baza i DP računanje preko osam 16-bitnih ili četiri 32-bitna lane-a. Kernel prepisuje jedan DP red uz čuvanje stare vrijednosti za narednu dijagonalu. Krajnji readovi iz nepotpune grupe dobiju skalarne poslove koje OpenMP raspoređuje zajedno sa SIMD grupama. Za referencu od 100.000 baza i 128 readova od 160 baza na četiri niti, novi kernel ima medijanu od 0,302 s prema 0,797 s za prethodni `simd-omp`, uz identične rezultate.
+U režimu `simd-omp` OpenMP raspoređuje grupe readova između niti. Niti dijele jednu read-only referencu, a svaka grupa ima vlastiti DP buffer i upisuje rezultate na svoja mjesta u izlazu. NEON vektorizuje poređenje baza i DP računanje preko osam 16-bitnih ili četiri 32-bitna lane-a. Kernel prepisuje jedan DP red ili kolonu uz čuvanje stare vrijednosti za narednu dijagonalu. Nepotpuna grupa koristi isti SIMD kernel uz maskirane lane-ove.
 
-Na ARM64 `auto` koristi `simd-omp` kada ima dovoljno punih grupa da popuni OpenMP niti. Duža referenca može zahtijevati 32-bitne koordinate čak i kad score stane u 16 bita. Za mali batch readova od najmanje 512 baza, referencu od najmanje 20.000 baza i siguran 16-bitni score, `auto` koristi `simd-wavefront`. Ostali ulazi idu kroz `wavefront` ili `batch`.
+Na ARM64 završni `auto` bira između `simd-omp` i `simd-wavefront`. Kada ima malo grupa i dovoljno posla unutar poravnanja, OpenMP raspodijeli i pločice, a NEON računa nezavisne ćelije na anti-dijagonali. Duža referenca može zahtijevati 32-bitne koordinate čak i kad score stane u 16 bita.
 
 `simd-wavefront` paralelizuje i readove i pločice. Različiti OpenMP timovi računaju readove, a svi timovi dijele istu read-only referencu. U svakom read-u taskovi prate sjeverne i zapadne zavisnosti pločica. NEON računa osam anti-dijagonalnih ćelija u 16-bitnom modu, odnosno četiri u 32-bitnom modu. Traceback smjerovi ostaju zapakovani po 2 bita. Na jednom read-u od 10.000 baza i referenci od 100.000 baza, medijana je bila 0,0889 sekunde naspram 0,1238 za wavefront. Na četiri read-a od 10.000 baza, `auto` je završio za 0,2715 sekunde, naspram 0,4339 za wavefront i 1,0497 za batch.
 
@@ -34,7 +34,7 @@ Ovo objašnjava i zašto ne pokrećem wavefront pool za svaki read istovremeno. 
 
 Glavni uporedivi benchmark koristio je istu determinističku referencu od 100.000 baza i 800 readova od 160 baza, pet zamjena po readu i seed 21021. To je ukupno 12,8 milijardi DP ćelija; bodovanje je match 2, mismatch −1 i gap −2. Build je bio Release sa Apple clangom i `-O3 -DNDEBUG -g`, na Apple M5 Pro sa 18 CPU jezgri i 24 GB RAM-a. Sve verzije su dale iste score-ove i koordinate.
 
-Rezultat za cijeli 800-read workload išao je od 35,11 sekundi za `full` do 0,94 sekunde za batch v1.7. Novi `auto` na istom ulazu bira 32-bitni `simd-omp` i ima medijanu od 0,852 s prema 0,907 s s prethodnim `auto`. Mjerenje ima sedam ponavljanja uz automatski broj niti. Memorija se u poređenju ranijih iteracija smanjila sa oko 371 MiB za `full` na oko 99 MiB za batch. Za jedan dugi read, `auto` je izmjeren oko 11 puta brži od trace verzije i 1,4 puta brži od običnog wavefronta. Kod batch SIMD wavefronta broj aktivnih traceback matrica ograničava se na približno 512 MiB procijenjene memorije.
+Rezultat za cijeli 800-read workload išao je od 35,11 sekundi za `full` do 0,94 sekunde za batch v1.7. Uz automatski broj niti, završno izdanje v2.1 izmjereno je na 0,491 s, a v2.0 na 0,911 s. Peak RSS se u tom poređenju smanjio sa 86,17 na 3,81 MiB. SIMD kernel u v2.1 na tom ulazu drži DP stanje po dužini reada od 160 baza, a v2.0 ga je držao po dužini reference od 100.000 baza. Kod batch SIMD wavefronta broj aktivnih traceback matrica ograničava se na približno 512 MiB procijenjene memorije.
 
 Važno ograničenje mjerenja je da `sample` prikazuje gdje su threadovi izvršavali kod i koliko su uzoraka proveli u sinhronizaciji, ali ne mjeri direktno cache misses ni čekanje na RAM. `/usr/bin/time -l` daje instrukcije, cikluse i IPC, ali ni IPC nije memory-stall brojač. Zato ne tvrdim da smo izmjerili memorijsko čekanje. Za takve hardverske brojače potreban je Apple Instruments CPU Counters iz pune Xcode instalacije. Umjesto toga sam zaključke vezao za ono što smo stvarno izmjerili: runtime, CPU zauzeće, memoriju i stack uzorke.
 
@@ -52,7 +52,7 @@ Zaključak je da ne postoji jedan najbolji paralelni režim za svaki ulaz. Za mn
 | v1.5.0 `wavefront` | Paralelne pločice po anti-dijagonalama | 5,13 s na 800-read ulazu; 8,29× za jedan 10 kbp read naspram trace |
 | v1.6.0 `wavefront` | Per-tile zavisnosti i spreman red | 2,46 s; manje čekanja na barijere |
 | v1.7.0 `batch` | Jedan worker pool preko nezavisnih readova | 0,944 s medijana; 13,55 GCUPS |
-| Lokalni `auto` kandidat | Bira `simd-omp`, `simd-wavefront`, `wavefront` ili `batch` prema ulazu | 0,852 s za 800 kratkih readova, 0,2715 s za četiri 10 kbp read-a |
+| v2.1.0 `auto` | Bira OpenMP + NEON preko readova ili preko pločica na ARM64 | 0,491 s za 800 kratkih readova prema 0,911 s u v2.0 |
 | Lokalni SIMD+OpenMP kandidat | Osam 16-bitnih ili četiri 32-bitna SIMD lane-a po grupi, jedan DP red po grupi | 0,302 s prema prethodnih 0,797 s na 128 × 160 bp uz 100 kbp reference i četiri niti |
 | Lokalni `simd-wavefront` kandidat | OpenMP timovi raspoređuju readove, taskovi pločice, NEON radi 8×16-bit ili 4×32-bit ćelije | 0,2715 s naspram 0,4339 s za četiri 10 kbp read-a |
 
@@ -72,6 +72,6 @@ Za mnogo kratkih readova pokretanje i koordinacija wavefronta svakog read-a tro�
 **Da li su izmjereni cache misses ili čekanje RAM-a?**  
 Ne. Imamo RSS, page brojače, instrukcije, cikluse, IPC i stack uzorke. Nijedan od tih brojeva sam po sebi nije memorijski stall counter.
 
-**Koje se revizije koriste za v1.7 i v2.0?**
+**Koje se revizije koriste za v1.7 i završno izdanje?**
 
-Demo uzima v1.7 batch iz commita `538379f`. Tag `v2.0.0` obuhvata `auto`, `simd-omp` i `simd-wavefront`.
+Demo uzima v1.7 batch iz commita `538379f`, a završni `auto` iz taga `v2.1.0`.
