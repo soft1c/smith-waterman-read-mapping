@@ -62,18 +62,24 @@ fi
 
 mkdir -p "$source_dir" "$binary_dir" "$result_dir"
 if [[ "$revision" == "working-tree" ]]; then
-  cp "$project_root/src/main.cpp" "$source_file"
+  sources=()
+  for name in main io scalar batch wavefront simd_batch simd_wavefront; do
+    cp "$project_root/src/$name.cpp" "$source_dir/$name.cpp"
+    sources+=("$source_dir/$name.cpp")
+  done
+  cp "$project_root"/src/*.h "$source_dir/"
 else
   git -C "$project_root" show "$revision:src/main.cpp" > "$source_file"
+  sources=("$source_file")
 fi
 
 if [[ "$revision" == "working-tree" || "$revision" == "v2.0.0" || "$revision" == "v2.1.0" ]]; then
   omp_prefix="$(brew --prefix libomp)"
   clang++ -O3 -DNDEBUG -g -std=c++17 -pthread \
     -Xclang -fopenmp -isystem "$omp_prefix/include" \
-    "$source_file" -o "$binary" "$omp_prefix/lib/libomp.dylib"
+    "${sources[@]}" -o "$binary" "$omp_prefix/lib/libomp.dylib"
 else
-  clang++ -O3 -DNDEBUG -g -std=c++17 -pthread "$source_file" -o "$binary"
+  clang++ -O3 -DNDEBUG -g -std=c++17 -pthread "${sources[@]}" -o "$binary"
 fi
 
 echo "Building $version from $revision ($mode)"

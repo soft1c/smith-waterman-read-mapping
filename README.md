@@ -41,6 +41,16 @@ Tabela wall/DP vremena, GCUPS-a, CPU zauzeća, peak RSS-a, VM brojača i profile
 
 Koristi se lokalno poravnanje s linearnom gap kaznom. Podrazumijevane vrijednosti su `match=2`, `mismatch=-1`, `gap=-2`. Koordinate su 0-based i half-open. Program vraća score i intervale, ali ne rekonstruiše traceback putanju niti CIGAR string. Ulazni format je FASTA; referentni fajl mora imati tačno jednu sekvencu.
 
+## Organizacija koda
+
+- `src/main.cpp` bira režim i pokreće poravnanje.
+- `src/io.cpp` učitava FASTA, obrađuje opcije i priprema CSV.
+- `src/scalar.cpp` sadrži sekvencijalne implementacije, a `src/batch.cpp` raspoređuje nezavisne readove.
+- `src/wavefront.cpp` sadrži paralelni wavefront sa `std::thread`.
+- `src/simd_batch.cpp` obrađuje grupe readova pomoću NEON-a i OpenMP-a.
+- `src/simd_wavefront.cpp` sadrži OpenMP zadatke i NEON računanje unutar pločica.
+- `src/types.h` i `src/alignment.h` definišu zajedničke tipove i interfejse.
+
 ## Izgradnja
 
 Potrebni su CMake 3.16+, C++17 kompajler i OpenMP podrška. Na macOS-u instaliraj CMake i OpenMP runtime:
@@ -59,7 +69,7 @@ Na Linuxu CMake obično sam pronađe OpenMP koji dolazi uz GCC; ako je OpenMP in
 
 ## Pokretanje svih iteracija za prezentaciju
 
-`scripts/demo_versions.py` kompajlira i pokreće v1.0–v2.1 nad istim FASTA fajlovima i scoring parametrima. Snimljene verzije uzima iz Gita bez promjene trenutne grane. Opcije `final-auto` i `final-simd-omp` grade trenutni `src/main.cpp`.
+`scripts/demo_versions.py` kompajlira i pokreće v1.0–v2.1 nad istim FASTA fajlovima i scoring parametrima. Snimljene verzije uzima iz Gita bez promjene trenutne grane. Opcije `final-auto` i `final-simd-omp` grade trenutne module iz `src/`.
 
 Za uporedivi benchmark iz izvještaja prvo napravi fiksni ulaz:
 

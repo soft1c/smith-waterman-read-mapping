@@ -20,6 +20,11 @@ import time
 
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
+CURRENT_SOURCES = (
+    "main.cpp", "io.cpp", "scalar.cpp", "batch.cpp", "wavefront.cpp",
+    "simd_batch.cpp", "simd_wavefront.cpp",
+)
+CURRENT_HEADERS = ("types.h", "io.h", "alignment.h", "wavefront_tile.h")
 VERSIONS = (
     ("v1.0.0", "bc38b86", "full"),
     ("v1.1.0", "bc38b86", "rolling"),
@@ -59,12 +64,6 @@ def fasta_sequences(path):
     return sequences
 
 
-def source_for(revision):
-    if revision == "working-tree":
-        return (ROOT / "src/main.cpp").read_text()
-    return run_text(["git", "show", f"{revision}:src/main.cpp"])
-
-
 def build_versions(build_dir, compiler, versions):
     build_dir.mkdir(parents=True, exist_ok=True)
     source_root = build_dir / "sources"
@@ -79,8 +78,14 @@ def build_versions(build_dir, compiler, versions):
     for label, revision, mode in versions:
         version_dir = source_root / label
         version_dir.mkdir(exist_ok=True)
-        source_path = version_dir / "main.cpp"
-        source_path.write_text(source_for(revision))
+        if revision == "working-tree":
+            for name in (*CURRENT_SOURCES, *CURRENT_HEADERS):
+                shutil.copy2(ROOT / "src" / name, version_dir / name)
+            source_paths = [version_dir / name for name in CURRENT_SOURCES]
+        else:
+            source_path = version_dir / "main.cpp"
+            source_path.write_text(run_text(["git", "show", f"{revision}:src/main.cpp"]))
+            source_paths = [source_path]
         binary_path = binary_root / f"sw_mapper-{label}"
         command = [compiler_path, *BUILD_FLAGS]
         if revision in ("working-tree", "v2.0.0", "v2.1.0"):
@@ -95,7 +100,8 @@ def build_versions(build_dir, compiler, versions):
                 openmp_link = []
         else:
             openmp_link = []
-        command.extend([str(source_path), "-o", str(binary_path), *openmp_link])
+        command.extend([*(str(path) for path in source_paths),
+                        "-o", str(binary_path), *openmp_link])
         print(f"BUILD {label} ({revision}, {mode})", flush=True)
         completed = subprocess.run(command, cwd=ROOT, capture_output=True, text=True)
         (version_dir / "build.stdout.txt").write_text(completed.stdout)
